@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gs_cpu_fastpath.h"
 #include "gs_texture_snapshot.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmt4.h"
@@ -474,7 +475,7 @@ public:
                                  (uint64_t(state.textureHeight) << 32);
             const auto [first, last] = textures.equal_range(key);
             const auto same = std::find_if(first, last, [&](const auto& candidate) {
-                return *candidate.second == *draw.rgba;
+                return candidate.second.get() == draw.rgba.get() || *candidate.second == *draw.rgba;
             });
             if (same != last) {
                 draw.rgba = same->second;
@@ -492,6 +493,7 @@ public:
     }
 
     void vramWrite(const void* backend) {
+        gsSnapshotCache.onVramWriteAll(backend);
         if (!active()) return;
         std::lock_guard lock(mutex);
         if (owner != backend) return;
@@ -503,6 +505,7 @@ public:
     // their physical destination pages to detect writes into GPU attachments.
     void imageUpload(const void* backend, const GSTransferCommand& transfer, uint32_t firstPixel,
                      std::span<const uint8_t> data) {
+        gsSnapshotCache.onImageUpload(backend, transfer, firstPixel, data);
         if (!active()) return;
         std::lock_guard lock(mutex);
         if (owner != backend || frame.status != GsReplayFrame::Status::Complete) return;

@@ -104,6 +104,26 @@ drakengard_replace_pinned(fragment_observed
 drakengard_replace_pinned(fragment_observed
     "        WriteVramUnlocked(zpsm, zbp, fbw, x, y, z);"
     "        WriteVramUnlocked(zpsm, zbp, fbw, x, y, z);\n        drakengard::observeGsFragment(drakengard::GsFragmentProbe::DepthWrite);" "GS fragment stage 7")
+drakengard_replace_pinned(fragment_observed
+    "    u32 rawFramebufferPixel = 0;\n    u32 fbrgba = 0;\n    if (frmw)"
+    "    u32 rawFramebufferPixel = 0;\n    u32 fbrgba = 0;\n    if (destinationAlphaTestNeedsRead)" "GS lazy framebuffer read for DATE only")
+drakengard_replace_pinned(fragment_observed
+    "    if (writeMask.writesFramebuffer())\n    {"
+    [=[    if (writeMask.writesFramebuffer())
+    {
+        if (frmw && !destinationAlphaTestNeedsRead)
+        {
+            rawFramebufferPixel = ReadVramUnlocked(fpsm, fbp, fbw, x, y);
+            fbrgba = rawFramebufferPixel;
+            if (bitsPerPixel(fpsm) == 16)
+            {
+                fbrgba = Rgba5551ToRgba8888(fbrgba);
+            }
+            else if (fpsm == GS_PSM_CT24)
+            {
+                fbrgba |= 0x80000000u;
+            }
+        }]=] "GS deferred framebuffer read inside frame write")
 string(REPLACE "${fragment_body}" "${fragment_observed}" graphics_clut_measured "${graphics_clut_measured}")
 drakengard_replace_pinned(graphics_clut_measured
     "    const auto metricStart = drakengard::beginGsDrawMetric();"
@@ -115,7 +135,9 @@ drakengard_replace_pinned(graphics_clut_measured
                 return std::pair{value, compareVram && value == ReadVramUnlocked(tex.psm, tex.tbp0, tex.tbw, u / 16, v / 16)};
             });
     };
-    drakengard::gsFrameReplayCapture.draw(this, batch, snapshotTexture, {m_vram, m_vramSize});
+    drakengard::gsFrameReplayCapture.draw(this, batch, [&] {
+        return drakengard::gsSnapshotCache.get(this, batch, snapshotTexture);
+    }, {m_vram, m_vramSize});
     if (const auto* sink = drakengard::GsTextureSnapshotScope::active)
     {
         sink->submit(snapshotTexture());
@@ -192,8 +214,60 @@ drakengard_replace_pinned(graphics_clut_measured
     "    if (command.direction == 2u)\n        PerformLocalToLocalTransfer();"
     "    if (command.direction == 2u)\n    {\n        drakengard::gsFrameReplayCapture.vramWrite(this);\n        PerformLocalToLocalTransfer();\n    }"
     "GS frame replay local transfer")
+drakengard_replace_pinned(graphics_clut_measured
+    "    m_texturePageCache.Invalidate();\n    m_transfer = {};"
+    "    m_texturePageCache.Invalidate();\n    drakengard::gsSnapshotCache.onReset(this);\n    m_transfer = {};"
+    "GS snapshot cache reset hook")
+drakengard_replace_pinned(graphics_clut_measured
+    "    drakengard::observeGsClutLoad();"
+    "    drakengard::observeGsClutLoad();\n    drakengard::gsSnapshotCache.onClutLoad(this);"
+    "GS snapshot cache CLUT hook")
+drakengard_replace_pinned(graphics_clut_measured
+    "void GSCpuBackend::TextureFlush()\n{\n    std::lock_guard<std::mutex> lock(m_mutex);\n    m_texturePageCache.Invalidate();\n}"
+    "void GSCpuBackend::TextureFlush()\n{\n    std::lock_guard<std::mutex> lock(m_mutex);\n    m_texturePageCache.Invalidate();\n    drakengard::gsSnapshotCache.onTextureFlush(this);\n}"
+    "GS snapshot cache flush hook")
+drakengard_replace_pinned(graphics_clut_measured
+    "    DrawPrimitive(batch);\n    fragments.complete();"
+    "    DrawPrimitive(batch);\n    drakengard::gsSnapshotCache.onDrawComplete(this, batch);\n    fragments.complete();"
+    "GS snapshot cache draw completion hook")
+drakengard_replace_pinned(graphics_clut_measured
+    "uint32_t GSCpuBackend::ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const\n{\n    if (!m_vram)\n        return 0u;\n    return m_readVramFuncs[psm & 0x3Fu](m_vram, base, bw, x, y);\n}"
+    "uint32_t GSCpuBackend::ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const\n{\n    if (!m_vram)\n        return 0u;\n    if (const auto fast = drakengard::fastReadFrameOrDepth(m_vram, psm, base, bw, x, y)) return *fast;\n    return m_readVramFuncs[psm & 0x3Fu](m_vram, base, bw, x, y);\n}"
+    "GS fast frame and depth read")
+drakengard_replace_pinned(graphics_clut_measured
+    "void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)\n{\n    if (!m_vram)\n        return;\n    m_writeVramFuncs[psm & 0x3Fu](m_vram, base, bw, x, y, value);\n}"
+    "void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)\n{\n    if (!m_vram)\n        return;\n    if (drakengard::fastWriteFrameOrDepth(m_vram, psm, base, bw, x, y, value)) return;\n    m_writeVramFuncs[psm & 0x3Fu](m_vram, base, bw, x, y, value);\n}"
+    "GS fast frame and depth write")
+drakengard_replace_pinned(graphics_clut_measured
+    "    return GSMem::ReadTexture(m_texturePageCache, m_vram, psm, base, bw, x, y);"
+    "    if (const auto fast = drakengard::fastReadTexture(m_texturePageCache, m_vram, psm, base, bw, x, y)) return *fast;\n    return GSMem::ReadTexture(m_texturePageCache, m_vram, psm, base, bw, x, y);"
+    "GS fast texture read")
+drakengard_replace_pinned(graphics_clut_measured
+    "    minX = clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);"
+    "    if (maxX + 1 < static_cast<int>(ctx.scissor.x0) || minX - 1 > static_cast<int>(ctx.scissor.x1) ||\n        maxY + 1 < static_cast<int>(ctx.scissor.y0) || minY - 1 > static_cast<int>(ctx.scissor.y1))\n        return;\n\n    minX = clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);"
+    "GS triangle early scissor cull")
+drakengard_replace_pinned(graphics_clut_measured
+    "    for (int y = minY; y <= maxY; ++y)\n    {\n        float py = static_cast<float>(y) + 0.5f;"
+    "    const auto fastClut = drakengard::buildGsFastClut(state, m_clut, [&](uint8_t idx) {\n        return LookupCLUT(state, idx, ctx.tex0.cpsm, ctx.tex0.csm, ctx.tex0.csa, ctx.tex0.psm);\n    });\n    for (int y = minY; y <= maxY; ++y)\n    {\n        float py = static_cast<float>(y) + 0.5f;"
+    "GS triangle predecoded CLUT")
+drakengard_replace_pinned(graphics_clut_measured
+    "                uint32_t texel = SampleTexture(state, is, it, iq, iu, iv);"
+    "                uint32_t texel = fastClut.valid ? drakengard::sampleIndexedFast(m_texturePageCache, m_vram, state, fastClut, is, it, iq, iu, iv) : SampleTexture(state, is, it, iq, iu, iv);"
+    "GS triangle fast indexed sample")
+drakengard_replace_pinned(graphics_clut_measured
+    "        for (int y = drawY0; y <= drawY1; ++y)\n        {\n            float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;"
+    "        const auto fastClut = drakengard::buildGsFastClut(state, m_clut, [&](uint8_t idx) {\n            return LookupCLUT(state, idx, tex.cpsm, tex.csm, tex.csa, tex.psm);\n        });\n        for (int y = drawY0; y <= drawY1; ++y)\n        {\n            float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;"
+    "GS sprite predecoded CLUT")
+drakengard_replace_pinned(graphics_clut_measured
+    "                    texel = SampleTexture(state, 0.0f, 0.0f, 1.0f, sampleU, sampleV);"
+    "                    texel = fastClut.valid ? drakengard::sampleIndexedFast(m_texturePageCache, m_vram, state, fastClut, 0.0f, 0.0f, 1.0f, sampleU, sampleV) : SampleTexture(state, 0.0f, 0.0f, 1.0f, sampleU, sampleV);"
+    "GS sprite fast indexed sample fst")
+drakengard_replace_pinned(graphics_clut_measured
+    "                    texel = SampleTexture(state, texUf / static_cast<float>(texW), texVf / static_cast<float>(texH), 1.0f, 0u, 0u);"
+    "                    texel = fastClut.valid ? drakengard::sampleIndexedFast(m_texturePageCache, m_vram, state, fastClut, texUf / static_cast<float>(texW), texVf / static_cast<float>(texH), 1.0f, 0u, 0u) : SampleTexture(state, texUf / static_cast<float>(texW), texVf / static_cast<float>(texH), 1.0f, 0u, 0u);"
+    "GS sprite fast indexed sample stq")
 file(CONFIGURE OUTPUT "${graphics_file}"
-    CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"gs_bilinear.h\"\n#include \"gs_scanout.h\"\n#include \"gs_frame_replay.h\"\n#include \"capture/gs_color_diagnostic.h\"\n${graphics_clut_measured}" @ONLY)
+    CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"gs_bilinear.h\"\n#include \"gs_scanout.h\"\n#include \"gs_frame_replay.h\"\n#include \"gs_cpu_fastpath.h\"\n#include \"capture/gs_color_diagnostic.h\"\n${graphics_clut_measured}" @ONLY)
 set_source_files_properties("${graphics_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/gs")
 get_target_property(runtime_sources ps2_runtime SOURCES)

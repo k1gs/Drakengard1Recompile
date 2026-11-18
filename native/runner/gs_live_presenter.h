@@ -5,6 +5,8 @@
 #include "host_frame_presenter.h"
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string_view>
 
@@ -35,6 +37,21 @@ public:
 
     void beforeLatch() {
         activeRows = 0;
+        if (!std::getenv("DRAKENGARD_GS_REPLAY_TICK") && ++checkTick % 5 == 0) {
+            std::ifstream file("gs-live-scale.txt");
+            if (!file.is_open()) file.open("../../gs-live-scale.txt");
+            if (file.is_open()) {
+                int newScale = 0;
+                if (file >> newScale && newScale >= 1 && newScale <= 4) {
+                    const int effectiveScale = (newScale == 1) ? 0 : newScale;
+                    if (effectiveScale != scale) {
+                        std::cerr << "[gs-live] dynamic scale changed from " << scale << "x to " << newScale << "x\n";
+                        release();
+                        scale = effectiveScale;
+                    }
+                }
+            }
+        }
         if (!scale || recording) return;
         recording = gsFrameReplayCapture.arm(64u * 1024 * 1024, true);
         if (recording) std::cerr << "[gs-live] armed internal scale " << scale << "x\n";
@@ -75,7 +92,29 @@ public:
             tick = frame->endTick;
             drawCount = frame->draws.size();
             submitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            if (++dumpTick % 5 == 0) {
+                std::filesystem::path dumpPath;
+                if (std::filesystem::exists("gs-live-dump.txt")) dumpPath = "gs-live-dump.txt";
+                else if (std::filesystem::exists("../../gs-live-dump.txt")) dumpPath = "../../gs-live-dump.txt";
+                if (!dumpPath.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove(dumpPath, ec);
+                    std::filesystem::create_directories("work", ec);
+                    std::filesystem::create_directories("../../work", ec);
+                    Image img = LoadImageFromTexture(target.texture);
+                    if (img.data) {
+                        ImageFlipVertical(&img);
+                        ExportImage(img, "work/chapter1-live-3x.png");
+                        ExportImage(img, "../../work/chapter1-live-3x.png");
+                        UnloadImage(img);
+                        std::cerr << "[gs-live] dumped frame tick=" << frame->endTick << " to work/chapter1-live-3x.png\n";
+                    }
+                }
+            }
         } catch (const std::exception& error) {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glDepthMask(GL_TRUE);
             if (error.what() != lastError) {
                 lastError = error.what();
                 std::cerr << "[gs-live] CPU fallback at tick " << frame->endTick << ": " << lastError << '\n';
@@ -97,11 +136,17 @@ public:
         if (blend) rlEnableColorBlend();
         if (tick != lastPresentedTick) {
             lastPresentedTick = tick;
-            if (++presented == 1 || presented % 120 == 0)
+            ++presented;
+            totalSubmitMs += submitMs;
+            if (presented == 1 || presented == 10 || presented == 30 || presented % 60 == 0) {
+                const auto snapStats = gsSnapshotCache.stats();
                 std::cerr << "[gs-live] presented tick=" << tick << " raster=" << target.texture.width
                           << 'x' << target.texture.height << " activeRows=" << activeRows
                           << " commands=" << drawCount << " submitMs=" << submitMs
-                          << " frames=" << presented << " rejected=" << rejected << '\n';
+                          << " meanSubmitMs=" << (totalSubmitMs / double(presented))
+                          << " frames=" << presented << " rejected=" << rejected
+                          << " snapHits=" << snapStats.hits << " snapMisses=" << snapStats.misses << '\n';
+            }
         }
         return true;
     }
@@ -109,7 +154,18 @@ public:
     void release() {
         if (recording) gsFrameReplayCapture.stop();
         recording = false;
+        if (presented > 0) {
+            const auto snapStats = gsSnapshotCache.stats();
+            std::cerr << "[gs-live] summary frames=" << presented << " rejected=" << rejected
+                      << " meanSubmitMs=" << (totalSubmitMs / double(presented))
+                      << " snapHits=" << snapStats.hits << " snapMisses=" << snapStats.misses << '\n';
+        }
         activeRows = 0;
+        presented = 0;
+        rejected = 0;
+        totalSubmitMs = 0;
+        lastPresentedTick = 0;
+        tick = 0;
         renderer.reset();
         if (target.id) UnloadRenderTexture(target);
         target = {};
@@ -121,9 +177,9 @@ private:
     std::string lastError;
     int scale{}, activeRows{};
     bool recording{};
-    uint64_t tick{}, lastPresentedTick{}, presented{}, rejected{};
+    uint64_t tick{}, lastPresentedTick{}, presented{}, rejected{}, checkTick{}, dumpTick{};
     std::size_t drawCount{};
-    double submitMs{};
+    double submitMs{}, totalSubmitMs{};
 };
 
 }
