@@ -1,4 +1,5 @@
 #include "iop_boot.h"
+#include "native_phase_time.h"
 #include "verify_input.h"
 #include "bootstrap_session.h"
 #include "strict_device_error.h"
@@ -121,6 +122,7 @@ void IopBoot::enableHostRtc() {
     std::cerr << "[cdvd-rtc] read-only host wall clock, CDVD GMT+9 calendar; no physical RTC/NVM claim\n";
 }
 void IopBoot::advance(uint32_t instructions) {
+    const NativePhaseTime timing(iopWallNanoseconds);
     try { impl->session->advance(instructions); }
     catch (const std::exception& error) { throw StrictDeviceError(error.what()); }
 }

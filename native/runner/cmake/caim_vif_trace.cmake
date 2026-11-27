@@ -73,7 +73,27 @@ function(drakengard_trace_caim_vif variable)
             "Caim VIF${vif} post UNPACK")
         set(one "${body}")
     endforeach()
-    set(${variable} "${zero}${one}" PARENT_SCOPE)
+    set(entry "    drakengard::CaimVifConsumerScope caimConsumer(data,sizeBytes,1);")
+    drakengard_replace_pinned(one "${entry}"
+        "    const drakengard::Vif1PacketTime vifPacket(sizeBytes);\n${entry}"
+        "VIF1 whole data packet timing")
+    foreach(branch IN ITEMS
+            "if (m_vif1PendingPath2ImageQwc != 0u);Direct"
+            "else if (opcode == VIF_DIRECT || opcode == VIF_DIRECTHL);Direct"
+            "else if ((opcode & 0x60) == 0x60);Unpack"
+            "else if (opcode == VIF_MSCAL || opcode == VIF_MSCALF);MicroControl"
+            "else if (opcode == VIF_MSCNT);MicroControl")
+        list(GET branch 0 condition)
+        list(GET branch 1 phase)
+        set(entry "        ${condition}\n        {")
+        drakengard_replace_pinned(one "${entry}"
+            "${entry}\n            const drakengard::Vif1WorkTime vifWork(vifPacket, drakengard::Vif1Work::${phase});"
+            "VIF1 ${condition} timing")
+    endforeach()
+    drakengard_replace_pinned(one "            if (wasMasked && !m_path3Masked)\n                flushMaskedPath3Packets();"
+        "            if (wasMasked && !m_path3Masked) {\n                const drakengard::Vif1WorkTime vifWork(vifPacket, drakengard::Vif1Work::UnmaskPath3);\n                flushMaskedPath3Packets();\n            }"
+        "VIF1 release of masked PATH3 packets")
+    set(${variable} "#include \"vif1_phase_time.h\"\n${zero}${one}" PARENT_SCOPE)
 endfunction()
 
 function(drakengard_trace_caim_micro variable)

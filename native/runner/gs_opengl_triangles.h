@@ -9,9 +9,15 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <stdexcept>
+#include <string_view>
+
+// The desktop runner uses raylib's bundled GLFW loader.
+extern "C" void (*glfwGetProcAddress(const char* name))();
 
 namespace drakengard {
 
@@ -35,6 +41,7 @@ struct GsOpenGlProfile {
     std::size_t passes{};
     std::size_t drawCalls{};
     std::size_t destinationCopies{};
+    std::size_t destinationBarriers{};
     uint64_t destinationCopyPixels{};
     std::size_t texturesUploaded{};
 };
@@ -42,6 +49,7 @@ struct GsOpenGlProfile {
 class GsOpenGlTriangles {
 public:
     GsOpenGlTriangles() {
+        textureBarrier = loadTextureBarrier();
         const Shader compiled = LoadShaderFromMemory(nullptr, FragmentShader);
         if (!compiled.id || compiled.id == rlGetShaderIdDefault())
             throw std::runtime_error("GS triangle shader did not link");
@@ -76,8 +84,9 @@ public:
         UnloadShader(shader);
     }
 
-    void renderFrame(RenderTexture2D target, int scale, const GsReplayFrame& frame, bool diagnostics = true,
-                     GsOpenGlProfile* profile = nullptr) const {
+    // Returns the number of full-width sprite Z inputs submitted to Z16 targets on this frame.
+    std::size_t renderFrame(RenderTexture2D target, int scale, const GsReplayFrame& frame, bool diagnostics = true,
+                            GsOpenGlProfile* profile = nullptr) const {
         using Clock = std::chrono::steady_clock;
         const auto ms = [](Clock::time_point a, Clock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
@@ -103,6 +112,7 @@ public:
         } targets{this, {}, profile};
         targets.items.reserve(plan.surfaces.size());
         std::size_t gpuTriangles = 0;
+        std::size_t wideZ16Sprites = 0;
         const auto tAlloc0 = Clock::now();
         for (const auto& surface : plan.surfaces) {
             if (surface.sampledFromCpu) {
@@ -120,21 +130,24 @@ public:
         } cacheTrim{this};
         std::vector<GsOpenGlTriangle> gpuDraws;
         gpuDraws.reserve(frame.draws.size());
+        std::vector<std::size_t> gpuOffsets;
+        gpuOffsets.reserve(frame.draws.size() + 1);
         const uint64_t frameBatchTick = glCacheTick + 1;
         std::size_t uploadedCount = 0;
         const auto tTex0 = Clock::now();
         for (std::size_t i = 0; i < frame.draws.size(); ++i) {
-            if (plan.surfaces[plan.passes[i].target].sampledFromCpu) {
-                gpuDraws.emplace_back();
-            } else {
+            gpuOffsets.push_back(gpuDraws.size());
+            if (!plan.passes[i].clipped && !plan.surfaces[plan.passes[i].target].sampledFromCpu) {
                 const auto& snapshot = frame.draws[i];
                 auto& out = gpuDraws.emplace_back(GsOpenGlTriangle{snapshot.batch, {}});
                 out.texture = acquireSnapshotTexture(snapshot, frameBatchTick, uploadedCount);
+                wideZ16Sprites += usesWideSpriteZ(snapshot.batch);
                 const auto type = snapshot.batch.state.prim.type;
                 if (diagnostics)
                     gpuTriangles += type == GS_PRIM_TRIANGLE || type == GS_PRIM_TRISTRIP || type == GS_PRIM_TRIFAN;
             }
         }
+        gpuOffsets.push_back(gpuDraws.size());
         if (profile) {
             profile->textureUploadMs += ms(tTex0, Clock::now());
             profile->texturesUploaded = uploadedCount;
@@ -157,7 +170,7 @@ public:
                 if (const auto index = plan.uploadTargets[nextUpload]) {
                     if (!initialized[*index]) {
                         const auto tSeed0 = Clock::now();
-                        const auto seed = makeGsReplaySeed(frame.initialVram, plan.surfaces[*index]);
+                        const auto seed = makeGsReplaySeed(frame.initialVramBytes(), plan.surfaces[*index]);
                         if (profile) profile->seedMs += ms(tSeed0, Clock::now());
                         render(targets.items[*index], scale, {}, BLANK, &seed, false, profile);
                         initialized[*index] = true;
@@ -170,33 +183,33 @@ public:
             }
             if (begin == plan.passes.size()) break;
             const auto index = plan.passes[begin].target;
-            if (plan.surfaces[index].sampledFromCpu) {
+            if (plan.passes[begin].clipped || plan.surfaces[index].sampledFromCpu) {
                 ++begin;
                 continue;
             }
             std::size_t end = begin;
             do {
                 if (const auto producer = plan.passes[end].textureSurface) {
-                    gpuDraws[end].colorSource = targets.items[*producer].texture;
-                    gpuDraws[end].colorSourcePage = plan.surfaces[*producer].frame.fbp;
+                    gpuDraws[gpuOffsets[end]].colorSource = targets.items[*producer].texture;
+                    gpuDraws[gpuOffsets[end]].colorSourcePage = plan.surfaces[*producer].frame.fbp;
                 }
                 ++end;
-            } while (end < plan.passes.size() && plan.passes[end].target == index &&
+            } while (end < plan.passes.size() && (plan.passes[end].clipped || plan.passes[end].target == index) &&
                      (nextUpload == frame.colorUploads.size() || frame.colorUploads[nextUpload].beforeDraw != end));
             std::optional<GsReplaySeed> seed;
             if (!initialized[index]) {
                 const auto tSeed0 = Clock::now();
-                seed = makeGsReplaySeed(frame.initialVram, plan.surfaces[index]);
+                seed = makeGsReplaySeed(frame.initialVramBytes(), plan.surfaces[index]);
                 if (profile) profile->seedMs += ms(tSeed0, Clock::now());
             }
-            render(targets.items[index], scale, std::span(gpuDraws).subspan(begin, end - begin),
+            render(targets.items[index], scale, std::span(gpuDraws).subspan(gpuOffsets[begin], gpuOffsets[end] - gpuOffsets[begin]),
                    BLANK, seed ? &*seed : nullptr, initialized[index], profile);
             initialized[index] = true;
             begin = end;
         }
         if (!initialized.front()) {
             const auto tSeed0 = Clock::now();
-            const auto seed = makeGsReplaySeed(frame.initialVram, plan.surfaces.front());
+            const auto seed = makeGsReplaySeed(frame.initialVramBytes(), plan.surfaces.front());
             if (profile) profile->seedMs += ms(tSeed0, Clock::now());
             render(targets.items.front(), scale, {}, BLANK, &seed, false, profile);
         }
@@ -219,6 +232,8 @@ public:
             glDeleteQueries(1, &gpuQuery);
             profile->gpuRenderMs = double(elapsedNs) * 1e-6;
         }
+        if (diagnostics && wideZ16Sprites) std::cerr << "[gs-replay] wideZ16Sprites=" << wideZ16Sprites << '\n';
+        return wideZ16Sprites;
     }
 
     // CPU-owned snapshots cross to the GL thread before any texture upload.
@@ -301,7 +316,7 @@ private:
 
     struct UploadedDraws {
         std::vector<GsOpenGlTriangle> draws;
-        std::unordered_map<const std::vector<uint8_t>*, Texture2D> textures;
+        std::unordered_map<GsSnapshotStorageKey, Texture2D, GsSnapshotStorageHash> textures;
         GsOpenGlProfile* profile{};
         ~UploadedDraws() { release(); }
         UploadedDraws() = default;
@@ -326,18 +341,15 @@ private:
             const auto& state = snapshot.batch.state;
             const auto width = state.textureWidth;
             const auto height = state.textureHeight;
-            const auto pixels = snapshot.pixels();
-            if (state.prim.tme) {
-                if (snapshot.status != Status::Decoded || !width || !height || width > 1024 || height > 1024 ||
-                    pixels.size() != std::size_t(width) * height * 4)
-                    throw std::invalid_argument("Missing or invalid decoded GS texture snapshot");
-            } else if (snapshot.status != Status::Untextured || !pixels.empty()) {
-                throw std::invalid_argument("Unexpected GS texture snapshot on an untextured draw");
-            }
+            if (!snapshot.validTexturePayload())
+                throw std::invalid_argument("Missing or invalid decoded GS texture snapshot");
             auto& draw = draws.emplace_back(GsOpenGlTriangle{snapshot.batch, {}});
             if (state.prim.tme) {
-                auto& texture = textures[snapshot.rgba.get()];
-                if (!texture.id) texture = createRgbaTexture(width, height, pixels.data());
+                auto& texture = textures[snapshot.storageKey()];
+                if (!texture.id) {
+                    std::vector<uint8_t> scratch;
+                    texture = createRgbaTexture(width, height, snapshot.decodedPixels(scratch).data());
+                }
                 draw.texture = texture;
             }
         }
@@ -365,8 +377,8 @@ public:
             validate(draw, target, draws.front().batch.state.context.frame);
             if (draw.colorSource.id == target.texture.id)
                 throw std::invalid_argument("GS replay samples the active color attachment");
-            needsDestination |= readsDestination(draw.batch.state);
             const auto& context = draw.batch.state.context;
+            needsDestination |= readsDestination(draw.batch.state) && !canReadAttachment(context);
             if (!usesDepth(context)) continue;
             if (depth && (context.zbuf.zbp != depth->zbp || context.zbuf.psm != depth->psm))
                 throw std::invalid_argument("GS triangles require a single depth surface");
@@ -486,18 +498,56 @@ public:
             if (profile) ++profile->drawCalls;
         }
         constexpr std::array<GLenum, 4> comparisons{GL_NEVER, GL_ALWAYS, GL_LEQUAL, GL_LESS};
+        BeginShaderMode(shader);
         for (const auto& draw : draws) {
             const auto& context = draw.batch.state.context;
             const auto test = depthTest(context);
             if (test == 0) continue;
-            glDepthFunc(comparisons[test]);
-            drawPrimitive(draw, target.texture.width, target.texture.height, scale, destination, profile);
+            // A sprite compares its full second-vertex Z with the stored Z16.
+            // A value above every stored depth passes both GEQUAL and GREATER.
+            glDepthFunc(usesWideSpriteZ(draw.batch) ? GL_ALWAYS : comparisons[test]);
+            drawPrimitive(draw, target.texture, scale, destination, profile);
         }
+        EndShaderMode();
         renderScope.finish();
         if (profile) profile->submitMs += ms(tSub0, Clock::now());
     }
 
 private:
+    using TextureBarrier = void (GLAD_API_PTR*)();
+
+    static TextureBarrier loadTextureBarrier() {
+        if (std::getenv("DRAKENGARD_GS_COPY_DESTINATION")) return nullptr;
+        GLint major = 0, minor = 0, count = 0;
+        glGetIntegerv(GL_MAJOR_VERSION, &major);
+        glGetIntegerv(GL_MINOR_VERSION, &minor);
+        bool supported = major > 4 || (major == 4 && minor >= 5);
+        if (!supported && glGetStringi) {
+            glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+            for (GLint i = 0; i < count; ++i) {
+                const auto* extension = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, i));
+                if (extension && std::string_view(extension) == "GL_ARB_texture_barrier") {
+                    supported = true;
+                    break;
+                }
+            }
+        }
+        return supported ? reinterpret_cast<TextureBarrier>(glfwGetProcAddress("glTextureBarrier")) : nullptr;
+    }
+
+    static int gsAlphaComparison(const GSContext& context) {
+        return (context.test & 1) ? int((context.test >> 1) & 7) : 1;
+    }
+
+    bool canReadAttachment(const GSContext& context) const {
+        // A single submitted rectangle reads each destination pixel at most
+        // once. Preserve the pre-draw copy when AFAIL can submit a second pass.
+        const int comparison = gsAlphaComparison(context);
+        const unsigned failAction = (context.test >> 12) & 3u;
+        return textureBarrier && (comparison <= 1 || failAction == 0 ||
+                                  (failAction == 2 && !gsReplayWritesDepth(context)));
+    }
+
     static bool readsDestination(const GSDrawState& state) {
         return state.prim.abe || (state.context.test & (1u << 14));
     }
@@ -506,6 +556,11 @@ private:
 
     static bool usesDepth(const GSContext& context) {
         return gsReplayUsesDepth(context);
+    }
+
+    static bool usesWideSpriteZ(const GSPrimitiveBatch& batch) {
+        return batch.state.prim.type == GS_PRIM_SPRITE && batch.vertices[1].z > 65535 &&
+               usesDepth(batch.state.context);
     }
 
     static void validate(const GsOpenGlTriangle& draw, RenderTexture2D target, const GSFrameReg& frame) {
@@ -549,12 +604,14 @@ private:
                     throw std::invalid_argument("GS texture addressing outside the decoded snapshot");
             }
         }
+        const double maxDepth = sprite ? std::numeric_limits<uint32_t>::max() : 65535u;
         for (const auto& vertex : std::span(draw.batch.vertices).first(draw.batch.vertexCount)) {
             if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y) || vertex.x < 0 || vertex.y < 0 ||
                 vertex.x >= 4096 || vertex.y >= 4096)
                 throw std::invalid_argument("Invalid GS triangle coordinates");
-            if (usesDepth(context) && (!(vertex.z >= 0 && vertex.z <= 65535) || vertex.z != std::floor(vertex.z)))
-                throw std::invalid_argument("GS triangle depth outside supported 16-bit integer range");
+            if (usesDepth(context) && (!(vertex.z >= 0 && vertex.z <= maxDepth) || vertex.z != std::floor(vertex.z)))
+                throw std::invalid_argument(sprite ? "GS sprite depth outside unsigned 32-bit integer range" :
+                                                     "GS triangle depth outside supported 16-bit integer range");
             if (state.prim.tme && !state.prim.fst &&
                 (!(vertex.q > 1e-8f && vertex.q <= 64) ||
                  !(std::abs(vertex.s) <= 4096.0f * vertex.q) || !(std::abs(vertex.t) <= 4096.0f * vertex.q)))
@@ -563,8 +620,9 @@ private:
         }
     }
 
-    void drawPrimitive(const GsOpenGlTriangle& draw, int width, int height, int scale, Texture2D destination,
+    void drawPrimitive(const GsOpenGlTriangle& draw, Texture2D attachment, int scale, Texture2D destination,
                        GsOpenGlProfile* profile = nullptr) const {
+        const int width = attachment.width, height = attachment.height;
         const auto& state = draw.batch.state;
         const auto& context = state.context;
         const auto& scissor = context.scissor;
@@ -581,7 +639,10 @@ private:
             colors[index] = {float(vertex.r), float(vertex.g), float(vertex.b), float(vertex.a)};
             coordinates[index] = state.prim.fst ? Vector3{float(vertex.u), float(vertex.v), 1.0f}
                                               : Vector3{vertex.s, vertex.t, vertex.q};
-            if (interpolateDepth) depths[index] = float(vertex.z);
+            if (interpolateDepth) {
+                // The GS writes the low halfword after the full-width sprite comparison.
+                depths[index] = sprite ? float(uint32_t(draw.batch.vertices[1].z) & 0xffffu) : float(vertex.z);
+            }
             fogFactors[index] = float(vertex.fog);
         }
         const auto [a, b, c] = positions;
@@ -592,7 +653,13 @@ private:
         if (left >= right || top >= bottom) return;
 
         const bool readDestination = readsDestination(state);
-        if (readDestination) {
+        if (readDestination && canReadAttachment(context)) {
+            // A rectangle covers each output pixel at most once. The shader
+            // fetches that same texel, with a barrier after prior writes.
+            textureBarrier();
+            destination = attachment;
+            if (profile) ++profile->destinationBarriers;
+        } else if (readDestination) {
             // Copy the affected rectangle after the preceding draw has flushed.
             // Sampling the live framebuffer attachment is undefined in OpenGL.
             rlActiveTextureSlot(0);
@@ -618,35 +685,40 @@ private:
         const int sourceLayout[] = {int(context.tex0.tbp0 / GSMem::BLOCKS_PER_PAGE), context.tex0.tbw,
                                     int(draw.colorSourcePage), draw.colorSource.id ? scale : 0};
         const float output[] = {float(height), float(scale)};
-        const bool alphaTestEnabled = context.test & 1;
-        const int alphaComparison = alphaTestEnabled ? int((context.test >> 1) & 7) : 1;
+        const int alphaComparison = gsAlphaComparison(context);
         const int alphaReference = int((context.test >> 4) & 255);
         const int destinationAlpha = context.test & (1u << 14) ? int((context.test >> 15) & 1) : -1;
         const auto submit = [&](bool failedAlpha, bool rgb, bool alpha, bool depth) {
             const int test[] = {alphaComparison, alphaReference, failedAlpha, destinationAlpha};
             glColorMask(rgb, rgb, rgb, alpha);
             glDepthMask(depth);
-            BeginShaderMode(shader);
+            // The pass owns the shader. rlDrawRenderBatchActive unbinds the
+            // GL program, so bind it once for this set of uniform writes.
+            rlEnableShader(shader.id);
+            const auto uniform = [](int location, const void* value, int type, int count = 1) {
+                if (location >= 0) rlSetUniform(location, value, type, count);
+            };
             const int seedMode = 0;
-            SetShaderValue(shader, seedModeLocation, &seedMode, SHADER_UNIFORM_INT);
-            SetShaderValueV(shader, positionsLocation, positions.data(), SHADER_UNIFORM_VEC2, 3);
-            SetShaderValueV(shader, colorsLocation, colors.data(), SHADER_UNIFORM_VEC4, 3);
-            SetShaderValueV(shader, textureCoordinatesLocation, coordinates.data(), SHADER_UNIFORM_VEC3, 3);
-            SetShaderValue(shader, depthsLocation, depths.data(), SHADER_UNIFORM_VEC3);
-            SetShaderValue(shader, fogFactorsLocation, fogFactors.data(), SHADER_UNIFORM_VEC3);
-            SetShaderValue(shader, fogColorLocation, fogColor, SHADER_UNIFORM_IVEC3);
-            SetShaderValue(shader, outputLocation, output, SHADER_UNIFORM_VEC2);
-            SetShaderValue(shader, modesLocation, modes, SHADER_UNIFORM_IVEC4);
-            SetShaderValue(shader, spriteLocation, &sprite, SHADER_UNIFORM_INT);
-            SetShaderValue(shader, wrapLocation, wrap, SHADER_UNIFORM_IVEC4);
-            SetShaderValue(shader, colorSourceLayoutLocation, sourceLayout, SHADER_UNIFORM_IVEC4);
-            SetShaderValue(shader, blendLocation, blend, SHADER_UNIFORM_IVEC4);
-            SetShaderValue(shader, alphaTestLocation, test, SHADER_UNIFORM_IVEC4);
-            if (state.prim.tme) SetShaderValueTexture(shader, samplerLocation, draw.texture);
-            if (draw.colorSource.id) SetShaderValueTexture(shader, colorSourceLocation, draw.colorSource);
-            if (readDestination) SetShaderValueTexture(shader, destinationLocation, destination);
+            uniform(seedModeLocation, &seedMode, SHADER_UNIFORM_INT);
+            uniform(positionsLocation, positions.data(), SHADER_UNIFORM_VEC2, 3);
+            uniform(colorsLocation, colors.data(), SHADER_UNIFORM_VEC4, 3);
+            uniform(textureCoordinatesLocation, coordinates.data(), SHADER_UNIFORM_VEC3, 3);
+            uniform(depthsLocation, depths.data(), SHADER_UNIFORM_VEC3);
+            uniform(fogFactorsLocation, fogFactors.data(), SHADER_UNIFORM_VEC3);
+            uniform(fogColorLocation, fogColor, SHADER_UNIFORM_IVEC3);
+            uniform(outputLocation, output, SHADER_UNIFORM_VEC2);
+            uniform(modesLocation, modes, SHADER_UNIFORM_IVEC4);
+            uniform(spriteLocation, &sprite, SHADER_UNIFORM_INT);
+            uniform(wrapLocation, wrap, SHADER_UNIFORM_IVEC4);
+            uniform(colorSourceLayoutLocation, sourceLayout, SHADER_UNIFORM_IVEC4);
+            uniform(blendLocation, blend, SHADER_UNIFORM_IVEC4);
+            uniform(alphaTestLocation, test, SHADER_UNIFORM_IVEC4);
+            if (state.prim.tme && samplerLocation >= 0) rlSetUniformSampler(samplerLocation, draw.texture.id);
+            if (draw.colorSource.id && colorSourceLocation >= 0) rlSetUniformSampler(colorSourceLocation, draw.colorSource.id);
+            if (readDestination && destinationLocation >= 0) rlSetUniformSampler(destinationLocation, destination.id);
             DrawRectangle(left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, WHITE);
-            EndShaderMode();
+            // Submit before the next draw changes masks or copies the destination.
+            rlDrawRenderBatchActive();
             if (profile) ++profile->drawCalls;
         };
         const bool writeDepth = gsReplayWritesDepth(context);
@@ -821,6 +893,7 @@ void main() {
 )GLSL";
 
     Shader shader{};
+    TextureBarrier textureBarrier{};
     int positionsLocation{}, colorsLocation{}, textureCoordinatesLocation{}, depthsLocation{}, outputLocation{};
     int modesLocation{}, spriteLocation{}, wrapLocation{}, samplerLocation{}, blendLocation{}, alphaTestLocation{};
     int destinationLocation{}, seedModeLocation{}, uploadOriginLocation{}, colorSourceLocation{}, colorSourceLayoutLocation{};
@@ -829,6 +902,7 @@ void main() {
         std::weak_ptr<const std::vector<uint8_t>> source;
         Texture2D texture{};
         uint64_t lastUse{};
+        GsSnapshotEncoding encoding = GsSnapshotEncoding::Rgba;
     };
     mutable std::vector<CachedGlTexture> snapshotTextureCache;
     mutable std::vector<Texture2D> seedPool;
@@ -872,30 +946,27 @@ void main() {
         const auto& state = snapshot.batch.state;
         const int width = state.textureWidth;
         const int height = state.textureHeight;
-        const auto pixels = snapshot.pixels();
-        if (state.prim.tme) {
-            if (snapshot.status != GsTextureSnapshot::Status::Decoded || !width || !height || width > 1024 ||
-                height > 1024 || pixels.size() != std::size_t(width) * height * 4)
-                throw std::invalid_argument("Missing or invalid decoded GS texture snapshot");
-        } else if (snapshot.status != GsTextureSnapshot::Status::Untextured || !pixels.empty()) {
-            throw std::invalid_argument("Unexpected GS texture snapshot on an untextured draw");
-        }
+        if (!snapshot.validTexturePayload())
+            throw std::invalid_argument("Missing or invalid decoded GS texture snapshot");
         if (!state.prim.tme) return {};
 
         for (auto& entry : snapshotTextureCache) {
             const auto locked = entry.source.lock();
-            if (locked && locked.get() == snapshot.rgba.get() &&
+            if (locked && locked.get() == snapshot.rgba.get() && entry.encoding == snapshot.encoding &&
                 entry.texture.width == width && entry.texture.height == height) {
                 entry.lastUse = ++glCacheTick;
                 return entry.texture;
             }
         }
 
+        std::vector<uint8_t> scratch;
+        const auto pixels = snapshot.decodedPixels(scratch);
         for (auto& entry : snapshotTextureCache) {
             if (entry.lastUse < frameBatchTick && entry.source.expired() &&
                 entry.texture.width == width && entry.texture.height == height) {
                 updateRgbaTexture(entry.texture, pixels.data());
                 entry.source = snapshot.rgba;
+                entry.encoding = snapshot.encoding;
                 entry.lastUse = ++glCacheTick;
                 ++uploadedCount;
                 return entry.texture;
@@ -916,11 +987,11 @@ void main() {
             }
             if (victim != snapshotTextureCache.end()) {
                 destroyRgbaTexture(victim->texture);
-                *victim = {snapshot.rgba, tex, ++glCacheTick};
+                *victim = {snapshot.rgba, tex, ++glCacheTick, snapshot.encoding};
                 return tex;
             }
         }
-        snapshotTextureCache.push_back({snapshot.rgba, tex, ++glCacheTick});
+        snapshotTextureCache.push_back({snapshot.rgba, tex, ++glCacheTick, snapshot.encoding});
         return tex;
     }
 

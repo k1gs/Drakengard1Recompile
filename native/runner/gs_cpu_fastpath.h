@@ -10,13 +10,13 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <bitset>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace drakengard {
@@ -136,6 +136,45 @@ inline uint32_t fastAddressByteC32(uint32_t base, uint32_t bw, uint32_t x, uint3
     return (pixelAddr << 2u) & static_cast<uint32_t>(GSMem::MEMORY_SIZE - 4u);
 }
 
+// COLCLAMP selects saturation or the low eight bits of the signed RGB blend result.
+inline uint8_t packGsBlendChannel(int value, bool clampColor) noexcept {
+    return static_cast<uint8_t>(clampColor ? std::clamp(value, 0, 255) : value);
+}
+
+inline void blendGsCt32SourceAlpha(uint8_t* pixel, uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+                                   bool clampColor = true) noexcept {
+    if (a == 128) {
+        const uint8_t source[]{r, g, b, a};
+        std::memcpy(pixel, source, sizeof(source));
+        return;
+    }
+    if (a == 0) {
+        pixel[3] = 0;
+        return;
+    }
+#if defined(DRAKENGARD_GS_BILINEAR_SSE2)
+    uint32_t destination;
+    std::memcpy(&destination, pixel, sizeof(destination));
+    const auto src = _mm_setr_epi16(r, g, b, a, 0, 0, 0, 0);
+    const auto dst = _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(destination)), _mm_setzero_si128());
+    const auto weights = _mm_set1_epi32((128 - int(a)) * 65536 + a);
+    const auto colors = _mm_madd_epi16(_mm_unpacklo_epi16(src, dst), weights);
+    auto words = _mm_packs_epi32(_mm_srai_epi32(colors, 7), _mm_setzero_si128());
+    if (!clampColor) words = _mm_and_si128(words, _mm_set1_epi16(255));
+    const auto rgba = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(words, _mm_setzero_si128())));
+    const auto result = (rgba & 0x00ffffffu) | (uint32_t(a) << 24);
+    std::memcpy(pixel, &result, sizeof(result));
+#else
+    const auto blend = [a, clampColor](int src, int dst) {
+        return packGsBlendChannel((((src - dst) * a) >> 7) + dst, clampColor);
+    };
+    pixel[0] = blend(r, pixel[0]);
+    pixel[1] = blend(g, pixel[1]);
+    pixel[2] = blend(b, pixel[2]);
+    pixel[3] = a;
+#endif
+}
+
 inline uint32_t fastAddressByteZ16(bool shiftS, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) noexcept {
     const uint32_t page = (base >> 5u) + (y >> 6u) * bw + (x >> 6u);
     const uint32_t blockId = (shiftS ? kGsBlockTableZ16S : kGsBlockTableZ16)[(y >> 3u) & 7u][(x >> 4u) & 3u];
@@ -144,11 +183,22 @@ inline uint32_t fastAddressByteZ16(bool shiftS, uint32_t base, uint32_t bw, uint
     return (pixelAddr << 1u) & static_cast<uint32_t>(GSMem::MEMORY_SIZE - 2u);
 }
 
+// PSMT8 uses 128x64 texels per page. Combine its block and column tables
+// once so a texture tap needs only one lookup for the in-page byte offset.
+inline const auto kGsPageOffsetsP8 = [] {
+    std::array<std::array<uint16_t, 128>, 64> offsets{};
+    for (unsigned y = 0; y < offsets.size(); ++y) {
+        for (unsigned x = 0; x < offsets[y].size(); ++x) {
+            const unsigned block = kGsBlockTableP8[y >> 4u][x >> 4u];
+            offsets[y][x] = uint16_t((block << 8u) + kGsColumnTable8[y & 15u][x & 15u]);
+        }
+    }
+    return offsets;
+}();
+
 inline uint32_t fastAddressByteP8(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) noexcept {
-    const uint32_t page = (bp >> 5u) + (y >> 6u) * ((bw * 64u) / 128u) + (x >> 7u);
-    const uint32_t blockId = kGsBlockTableP8[(y >> 4u) & 3u][(x >> 4u) & 7u];
-    const uint32_t colId = kGsColumnTable8[y & 15u][x & 15u];
-    const uint32_t pixelAddr = (page << 13u) + (((bp & 31u) + blockId) << 8u) + colId;
+    const uint32_t page = (y >> 6u) * ((bw * 64u) / 128u) + (x >> 7u);
+    const uint32_t pixelAddr = (bp << 8u) + (page << 13u) + kGsPageOffsetsP8[y & 63u][x & 127u];
     return pixelAddr & static_cast<uint32_t>(GSMem::MEMORY_SIZE - 1u);
 }
 
@@ -261,8 +311,21 @@ inline int fastWrapTextureCoordinate(int coordinate, int textureSize, uint8_t mo
     }
 }
 
-inline uint32_t sampleIndexedFast(GSMem::TexturePageCache& cache, const uint8_t* vram, const GSDrawState& state,
-                                  const GsFastClut& clut, float s, float t, float q, uint16_t u, uint16_t v) noexcept {
+// Only for scoped draws whose texture pages are flushed and immutable. The
+// caller restores the serial cache state using an address in the last sampled page.
+// Each worker updates its own reader on a separate cache line.
+struct alignas(64) GsFlushedTextureReader {
+    uint32_t lastAddress{};
+
+    const uint8_t* Resolve(const uint8_t* vram, uint32_t address) noexcept {
+        lastAddress = address;
+        return vram + address;
+    }
+};
+
+template<bool FourBit, class TextureReader>
+inline uint32_t sampleIndexedFastImpl(TextureReader& cache, const uint8_t* vram, const GSDrawState& state,
+                                      const GsFastClut& clut, float s, float t, float q, uint16_t u, uint16_t v) noexcept {
     const auto& ctx = state.context;
     const auto& tex = ctx.tex0;
     const int texW = state.textureWidth;
@@ -286,44 +349,181 @@ inline uint32_t sampleIndexedFast(GSMem::TexturePageCache& cache, const uint8_t*
         texVf = t * invQ * static_cast<float>(texH);
     }
 
-    const bool isT4 = tex.psm == GS_PSM_T4;
-    const auto samplePoint = [&](int sampleU, int sampleV) noexcept -> uint32_t {
-        const uint32_t wu = static_cast<uint32_t>(fastWrapTextureCoordinate(sampleU, texW, wrapU, minU, maxU));
-        const uint32_t wv = static_cast<uint32_t>(fastWrapTextureCoordinate(sampleV, texH, wrapV, minV, maxV));
-        if (isT4) {
-            uint32_t byteAddr{};
-            uint32_t shift{};
-            fastAddressByteP4(tex.tbp0, tex.tbw, wu, wv, byteAddr, shift);
-            const uint8_t idx = static_cast<uint8_t>((*cache.Resolve(vram, byteAddr) >> shift) & 0x0Fu);
-            return clut.entries[idx];
+    const auto wrapX = [&](int x) { return uint32_t(fastWrapTextureCoordinate(x, texW, wrapU, minU, maxU)); };
+    const auto wrapY = [&](int y) { return uint32_t(fastWrapTextureCoordinate(y, texH, wrapV, minV, maxV)); };
+    struct Tap { uint32_t address; uint32_t shift; };
+    const auto address = [&](uint32_t x, uint32_t y) {
+        if constexpr (FourBit) {
+            Tap tap{};
+            fastAddressByteP4(tex.tbp0, tex.tbw, x, y, tap.address, tap.shift);
+            return tap;
+        } else {
+            return Tap{fastAddressByteP8(tex.tbp0, tex.tbw, x, y), 0};
         }
-        const uint32_t byteAddr = fastAddressByteP8(tex.tbp0, tex.tbw, wu, wv);
-        const uint8_t idx = *cache.Resolve(vram, byteAddr);
-        return clut.entries[idx];
     };
+    const auto decode = [&](Tap tap, uint8_t byte) {
+        if constexpr (FourBit) return clut.entries[(byte >> tap.shift) & 15u];
+        else return clut.entries[byte];
+    };
+    const auto samplePoint = [&](Tap tap) { return decode(tap, *cache.Resolve(vram, tap.address)); };
 
     if (!state.linearFilter) {
-        return samplePoint(static_cast<int>(texUf), static_cast<int>(texVf));
+        return samplePoint(address(wrapX(static_cast<int>(texUf)), wrapY(static_cast<int>(texVf))));
     }
 
-    const float sampleU = texUf - 0.5f;
-    const float sampleV = texVf - 0.5f;
-    const int u0 = static_cast<int>(std::floor(sampleU));
-    const int v0 = static_cast<int>(std::floor(sampleV));
-    const int u1 = u0 + 1;
-    const int v1 = v0 + 1;
-    const float fx = sampleU - static_cast<float>(u0);
-    const float fy = sampleV - static_cast<float>(v0);
+    int u0, v0;
+    float fx{}, fy{};
+    unsigned fx4{}, fy4{};
+    if (state.prim.fst) {
+        // FST already supplies four fractional bits. Subtract half a texel
+        // and split the signed coordinates without rounding through float.
+        const int biasedU = int(u) - 8, biasedV = int(v) - 8;
+        u0 = biasedU >> 4;
+        v0 = biasedV >> 4;
+        fx4 = biasedU & 15;
+        fy4 = biasedV & 15;
+    } else {
+        const float sampleU = texUf - 0.5f;
+        const float sampleV = texVf - 0.5f;
+        u0 = static_cast<int>(std::floor(sampleU));
+        v0 = static_cast<int>(std::floor(sampleV));
+        fx = sampleU - static_cast<float>(u0);
+        fy = sampleV - static_cast<float>(v0);
+    }
+    const auto filter = [&](uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11) {
+        if (state.prim.fst) return filterGsBilinearUv4(c00, c10, c01, c11, fx4, fy4);
+        return filterGsBilinearRgba(c00, c10, c01, c11, fx, fy);
+    };
+    const auto x0 = wrapX(u0), x1 = wrapX(u0 + 1), y0 = wrapY(v0), y1 = wrapY(v0 + 1);
+    const auto t00 = address(x0, y0), t10 = address(x1, y0);
+    const auto t01 = address(x0, y1), t11 = address(x1, y1);
+    constexpr uint32_t offsetMask = GSMem::TexturePageCache::kPageSize - 1;
+    if ((((t00.address ^ t10.address) | (t00.address ^ t01.address) | (t00.address ^ t11.address)) & ~offsetMask) == 0) {
+        // One cache access is sufficient when no tap can replace the page.
+        const auto* page = cache.Resolve(vram, t00.address & ~offsetMask);
+        const auto samplePage = [&](Tap tap) { return decode(tap, page[tap.address & offsetMask]); };
+        return filter(samplePage(t00), samplePage(t10), samplePage(t01), samplePage(t11));
+    }
+    // Cross-page reads must retain their order and leave the last page cached.
+    const uint32_t c00 = samplePoint(t00);
+    const uint32_t c10 = samplePoint(t10);
+    const uint32_t c01 = samplePoint(t01);
+    const uint32_t c11 = samplePoint(t11);
+    return filter(c00, c10, c01, c11);
+}
 
-    const uint32_t c00 = samplePoint(u0, v0);
-    const uint32_t c10 = samplePoint(u1, v0);
-    const uint32_t c01 = samplePoint(u0, v1);
-    const uint32_t c11 = samplePoint(u1, v1);
-    return filterGsBilinearRgba(c00, c10, c01, c11, fx, fy);
+// One sampler per draw and worker. The serial reader can reuse taps only while
+// all four address the same resident GS page, including when VRAM aliases the draw.
+template<class Reader>
+class GsGouraudUvP8Sampler {
+public:
+    GsGouraudUvP8Sampler(Reader& reader, const uint8_t* vram, const GSDrawState& state, const GsFastClut& clut)
+        : reader(reader), vram(vram), state(state), clut(clut) {}
+
+    uint32_t sample(uint16_t u, uint16_t v) noexcept {
+        if constexpr (!std::is_same_v<Reader, GsFlushedTextureReader> &&
+                      !std::is_same_v<Reader, GSMem::TexturePageCache>) {
+            return sampleIndexedFastImpl<false>(reader, vram, state, clut, 0.0f, 0.0f, 1.0f, u, v);
+        } else {
+            // The bilinear base is floor((UV-8)/16). Add one to each base for
+            // the packed key so that the valid range is unsigned (0..4096).
+            const uint32_t bx = (unsigned(u) + 8u) >> 4, by = (unsigned(v) + 8u) >> 4;
+            const uint32_t quad = (by << 16) | bx;
+            const uint32_t uv = (uint32_t(v) << 16) | u;
+            if (quad != lastQuad) {
+                const auto& ctx = state.context;
+                const auto clamp = ctx.clamp;
+                const auto wrapX = [&](int x) {
+                    return fastWrapTextureCoordinate(x, state.textureWidth, clamp & 3u,
+                                                     (clamp >> 4) & 1023u, (clamp >> 14) & 1023u);
+                };
+                const auto wrapY = [&](int y) {
+                    return fastWrapTextureCoordinate(y, state.textureHeight, (clamp >> 2) & 3u,
+                                                     (clamp >> 24) & 1023u, (clamp >> 34) & 1023u);
+                };
+                const auto x0 = wrapX(int(bx) - 1), x1 = wrapX(int(bx));
+                const auto y0 = wrapY(int(by) - 1), y1 = wrapY(int(by));
+                const auto address = [&](int x, int y) { return fastAddressByteP8(ctx.tex0.tbp0, ctx.tex0.tbw, x, y); };
+                const auto a = address(x0, y0), b = address(x1, y0), c = address(x0, y1), d = address(x1, y1);
+                constexpr uint32_t offsetMask = GSMem::TexturePageCache::kPageSize - 1u;
+                const bool samePage = (((a ^ b) | (a ^ c) | (a ^ d)) & ~offsetMask) == 0;
+                lastQuad = quad;
+                if constexpr (std::is_same_v<Reader, GsFlushedTextureReader>) {
+                    taps = {clut.entries[vram[a]], clut.entries[vram[b]], clut.entries[vram[c]], clut.entries[vram[d]]};
+                    reader.lastAddress = samePage ? (a & ~offsetMask) : d;
+                } else if (samePage) {
+                    const auto* page = reader.Resolve(vram, a & ~offsetMask);
+                    const auto color = [&](uint32_t t) { return clut.entries[page[t & offsetMask]]; };
+                    taps = {color(a), color(b), color(c), color(d)};
+                } else {
+                    // Even zero-weight taps can evict the resident page. Revisit
+                    // all four in order on the next pixel, including repeated UV.
+                    const auto color = [&](uint32_t t) { return clut.entries[*reader.Resolve(vram, t)]; };
+                    taps = {color(a), color(b), color(c), color(d)};
+                    lastQuad = ~uint32_t{0};
+                }
+            } else if (uv == lastUv) {
+                return filtered;
+            }
+            lastUv = uv;
+            filtered = filterGsBilinearUv4(taps[0], taps[1], taps[2], taps[3], (u - 8u) & 15u, (v - 8u) & 15u);
+            return filtered;
+        }
+    }
+
+private:
+    Reader& reader;
+    const uint8_t* vram;
+    const GSDrawState& state;
+    const GsFastClut& clut;
+    uint32_t lastQuad = ~uint32_t{0}, lastUv{}, filtered{};
+    std::array<uint32_t, 4> taps{};
+};
+
+template<class TextureReader>
+inline uint32_t sampleIndexedFast(TextureReader& cache, const uint8_t* vram, const GSDrawState& state,
+                                  const GsFastClut& clut, float s, float t, float q, uint16_t u, uint16_t v) noexcept {
+    if (state.context.tex0.psm == GS_PSM_T4)
+        return sampleIndexedFastImpl<true>(cache, vram, state, clut, s, t, q, u, v);
+    return sampleIndexedFastImpl<false>(cache, vram, state, clut, s, t, q, u, v);
 }
 
 inline constexpr std::size_t kGsFastPageCount = GSMem::MEMORY_SIZE / GSMem::GS_PAGE_SIZE;
-using GsPageMask = std::bitset<kGsFastPageCount>;
+
+class GsPageMask {
+public:
+    void set(std::size_t page) noexcept { words[page / 64] |= uint64_t{1} << (page % 64); }
+    void set() noexcept { words.fill(UINT64_MAX); }
+    void reset() noexcept { words.fill(0); }
+    bool test(std::size_t page) const noexcept { return (words[page / 64] >> (page % 64)) & 1u; }
+
+    bool none() const noexcept {
+        return std::all_of(words.begin(), words.end(), [](uint64_t word) { return word == 0; });
+    }
+
+    bool intersects(const GsPageMask& other) const noexcept {
+        for (std::size_t i = 0; i < words.size(); ++i)
+            if (words[i] & other.words[i]) return true;
+        return false;
+    }
+
+    GsPageMask& operator|=(const GsPageMask& other) noexcept {
+        for (std::size_t i = 0; i < words.size(); ++i) words[i] |= other.words[i];
+        return *this;
+    }
+
+    template<class Visit>
+    void forEachPage(Visit visit) const noexcept {
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            for (uint64_t word = words[i]; word; word &= word - 1)
+                visit(i * 64 + std::countr_zero(word));
+        }
+    }
+
+private:
+    static_assert(kGsFastPageCount % 64 == 0);
+    std::array<uint64_t, kGsFastPageCount / 64> words{};
+};
 
 inline GsPageMask computeGsTexturePages(uint8_t psm, uint32_t tbp0, uint8_t tbw, uint16_t width, uint16_t height) noexcept {
     GsPageMask pages;
@@ -453,6 +653,7 @@ class GsSnapshotCache {
 public:
     static constexpr std::size_t MaxSnapshots = 128;
     static constexpr std::size_t MaxBackends = 16;
+    static constexpr std::size_t MaxPalettes = 16;
 
     struct Stats {
         uint64_t hits{};
@@ -467,18 +668,33 @@ public:
             state->unflushedPages.reset();
             const uint64_t nextEpoch = ++state->epoch;
             state->pageEpoch.fill(nextEpoch);
-            ++state->clutEpoch;
+            state->clutEpoch = ++state->nextClutEpoch;
+            state->palettes.clear();
+            state->nextPaletteSlot = 0;
             state->entries.clear();
             state->lastUse = ++accessTick;
         }
     }
 
-    void onClutLoad(const void* backend) {
+    void onClutLoad(const void* backend, const std::array<uint16_t, 512>& clut) {
         if (!backend) return;
         std::lock_guard lock(mutex);
         auto& state = findOrCreateBackend(backend);
-        ++state.clutEpoch;
         state.lastUse = ++accessTick;
+        const auto existing = std::find_if(state.palettes.begin(), state.palettes.end(),
+                                           [&](const auto& palette) { return palette.words == clut; });
+        if (existing != state.palettes.end()) {
+            state.clutEpoch = existing->epoch;
+            return;
+        }
+        state.clutEpoch = ++state.nextClutEpoch;
+        const PaletteVersion version{clut, state.clutEpoch};
+        if (state.palettes.size() < MaxPalettes) {
+            state.palettes.push_back(version);
+        } else {
+            state.palettes[state.nextPaletteSlot] = version;
+            state.nextPaletteSlot = (state.nextPaletteSlot + 1) % MaxPalettes;
+        }
     }
 
     void onTextureFlush(const void* backend) {
@@ -508,9 +724,7 @@ public:
         auto& state = findOrCreateBackend(backend);
         state.unflushedPages |= pages;
         const uint64_t nextEpoch = ++state.epoch;
-        for (std::size_t p = 0; p < kGsFastPageCount; ++p) {
-            if (pages.test(p)) state.pageEpoch[p] = nextEpoch;
-        }
+        pages.forEachPage([&](std::size_t page) { state.pageEpoch[page] = nextEpoch; });
         state.lastUse = ++accessTick;
     }
 
@@ -522,14 +736,18 @@ public:
         auto& state = findOrCreateBackend(backend);
         state.unflushedPages |= pages;
         const uint64_t nextEpoch = ++state.epoch;
-        for (std::size_t p = 0; p < kGsFastPageCount; ++p) {
-            if (pages.test(p)) state.pageEpoch[p] = nextEpoch;
-        }
+        pages.forEachPage([&](std::size_t page) { state.pageEpoch[page] = nextEpoch; });
         state.lastUse = ++accessTick;
     }
 
+    bool allTexturePagesFlushed(const void* backend, const GsPageMask& pages) {
+        std::lock_guard lock(mutex);
+        const auto* state = findBackend(backend);
+        return state && !state->unflushedPages.intersects(pages);
+    }
+
     template<class SnapshotFn>
-    GsTextureSnapshot get(const void* backend, const GSPrimitiveBatch& batch, SnapshotFn&& snapshotFn) {
+    GsTextureSnapshot get(const void* backend, const GSPrimitiveBatch& batch, SnapshotFn&& snapshotFn, bool compact = false) {
         using Status = GsTextureSnapshot::Status;
         if (!batch.state.prim.tme) return {batch, Status::Untextured, {}, false};
 
@@ -546,7 +764,19 @@ public:
         }
 
         const auto texPages = computeGsTexturePages(tex.psm, tex.tbp0, tex.tbw, width, height);
+        // Snapshot traversal can see stale sampler bytes only on its first
+        // physical page. For later pages the VRAM epochs still guard reuse.
+        const auto firstAddress = [&] {
+            if (tex.psm == GS_PSM_CT32) return fastAddressByteC32(tex.tbp0, tex.tbw, 0, 0);
+            if (tex.psm == GS_PSM_T8) return fastAddressByteP8(tex.tbp0, tex.tbw, 0, 0);
+            uint32_t address, shift;
+            fastAddressByteP4(tex.tbp0, tex.tbw, 0, 0, address, shift);
+            return address;
+        }();
+        const auto firstPage = firstAddress / GSMem::GS_PAGE_SIZE;
         SnapshotKey key{};
+        const auto encoding = gsLiveTextureEncoding(state, compact);
+        key.encoding = encoding;
         key.tbp0 = tex.tbp0;
         key.width = width;
         key.height = height;
@@ -567,7 +797,7 @@ public:
             std::lock_guard lock(mutex);
             auto& bState = findOrCreateBackend(backend);
             bState.lastUse = ++accessTick;
-            if ((texPages & bState.unflushedPages).any()) {
+            if (bState.unflushedPages.test(firstPage)) {
                 ++statUncachedBypass;
                 return snapshotFn();
             }
@@ -578,18 +808,18 @@ public:
                 if (entry.key == key && entry.maxPageEpoch == expectedMaxEpoch) {
                     entry.lastUse = ++bState.entryTick;
                     ++statHits;
-                    return {batch, Status::Decoded, entry.rgba, entry.matchesVram};
+                    return {batch, Status::Decoded, entry.rgba, entry.matchesVram, encoding};
                 }
             }
         }
 
         auto result = snapshotFn();
         ++statMisses;
-        if (result.status == Status::Decoded && result.rgba) {
+        if (result.status == Status::Decoded && result.rgba && result.encoding == encoding) {
             std::lock_guard lock(mutex);
             if (auto* bState = findBackend(backend)) {
                 const uint64_t currentClut = indexed ? bState->clutEpoch : 0;
-                if ((texPages & bState->unflushedPages).none() &&
+                if (!bState->unflushedPages.test(firstPage) &&
                     currentClut == expectedClutEpoch &&
                     maxPageEpoch(*bState, texPages) == expectedMaxEpoch) {
                     const uint64_t stamp = ++bState->entryTick;
@@ -642,6 +872,7 @@ private:
         uint8_t ta0{};
         uint8_t ta1{};
         uint8_t aem{};
+        GsSnapshotEncoding encoding = GsSnapshotEncoding::Rgba;
         uint64_t clutEpoch{};
         bool operator==(const SnapshotKey&) const = default;
     };
@@ -654,12 +885,20 @@ private:
         uint64_t lastUse{};
     };
 
+    struct PaletteVersion {
+        std::array<uint16_t, 512> words;
+        uint64_t epoch;
+    };
+
     struct BackendState {
         const void* owner{};
         GsPageMask unflushedPages{};
         std::array<uint64_t, kGsFastPageCount> pageEpoch{};
         uint64_t epoch{1};
         uint64_t clutEpoch{1};
+        uint64_t nextClutEpoch{1};
+        std::vector<PaletteVersion> palettes;
+        std::size_t nextPaletteSlot{};
         uint64_t entryTick{0};
         uint64_t lastUse{0};
         std::vector<Entry> entries;
@@ -695,9 +934,7 @@ private:
 
     static uint64_t maxPageEpoch(const BackendState& state, const GsPageMask& pages) noexcept {
         uint64_t highest = 0;
-        for (std::size_t p = 0; p < kGsFastPageCount; ++p) {
-            if (pages.test(p)) highest = std::max(highest, state.pageEpoch[p]);
-        }
+        pages.forEachPage([&](std::size_t page) { highest = std::max(highest, state.pageEpoch[page]); });
         return highest;
     }
 

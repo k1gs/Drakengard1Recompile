@@ -23,6 +23,18 @@ function(drakengard_configure_runner)
     include("${REPO_ROOT}/native/runner/cmake/body_probe.cmake")
     drakengard_prepare_body_probe(guest_sources)
     drakengard_correct_signed_branches(guest_sources "${CMAKE_BINARY_DIR}/guest_branches")
+    if(MSVC)
+        foreach(guest_unit IN LISTS guest_sources)
+            if(guest_unit MATCHES "/fn_001FA3C4_0x1fa3c4[.]cpp$")
+                # This generated function takes much longer with MSVC's /Ob2.
+                # Compile it separately so other translated functions keep their flags.
+                set_property(SOURCE "${guest_unit}" TARGET_DIRECTORY ps2EntryRunner
+                    APPEND PROPERTY COMPILE_OPTIONS /Ob0)
+                set_source_files_properties("${guest_unit}" TARGET_DIRECTORY ps2EntryRunner
+                    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+            endif()
+        endforeach()
+    endif()
     target_sources(ps2EntryRunner PRIVATE
         "${REPO_ROOT}/native/runner/main.cpp"
         "${REPO_ROOT}/native/runner/host_pad_input.cpp"
@@ -112,12 +124,28 @@ function(drakengard_configure_runner)
     include("${REPO_ROOT}/native/runner/cmake/graphics.cmake")
     include("${REPO_ROOT}/native/runner/cmake/vu_micro.cmake")
     set(vu_core "${CMAKE_BINARY_DIR}/private_vf0_VuCore.cpp")
-    drakengard_prepare_micro_vf0("${CMAKE_SOURCE_DIR}" "${vu_core}")
+    set(vu_upper "${CMAKE_BINARY_DIR}/private_VuUpper.cpp")
+    set(vu_headers "${CMAKE_BINARY_DIR}/private_headers")
+    set(vu_header "${vu_headers}/runtime/ps2_vu1.h")
+    drakengard_prepare_micro_vf0("${CMAKE_SOURCE_DIR}" "${vu_core}" "${vu_headers}")
+    drakengard_prepare_vu_upper("${CMAKE_SOURCE_DIR}" "${vu_upper}")
+    # PS2Runtime embeds the VU instances. Load the same declaration even
+    # when upstream headers include their neighboring original by quoted path.
+    if(MSVC)
+        target_compile_options(ps2_runtime PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:/FI${vu_header}>")
+    else()
+        target_compile_options(ps2_runtime PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${vu_header}\">")
+    endif()
+    get_target_property(vu_runner_pch ps2EntryRunner PRECOMPILE_HEADERS)
+    if(vu_runner_pch)
+        list(PREPEND vu_runner_pch "${vu_header}")
+        set_property(TARGET ps2EntryRunner PROPERTY PRECOMPILE_HEADERS "${vu_runner_pch}")
+    endif()
     get_target_property(vu_sources ps2_runtime SOURCES)
-    list(FILTER vu_sources EXCLUDE REGEX "/ps2_vu1_core[.]cpp$")
+    list(FILTER vu_sources EXCLUDE REGEX "/ps2_vu1_(core|upper)[.]cpp$")
     set_property(TARGET ps2_runtime PROPERTY SOURCES "${vu_sources}")
-    target_sources(ps2_runtime PRIVATE "${vu_core}")
-    set_source_files_properties("${vu_core}" TARGET_DIRECTORY ps2_runtime PROPERTIES
+    target_sources(ps2_runtime PRIVATE "${vu_core}" "${vu_upper}")
+    set_source_files_properties("${vu_core}" "${vu_upper}" TARGET_DIRECTORY ps2_runtime PROPERTIES
         INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/vu")
     include("${REPO_ROOT}/native/runner/cmake/write_watch.cmake")
 endfunction()

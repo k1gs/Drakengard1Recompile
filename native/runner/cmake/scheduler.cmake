@@ -21,6 +21,8 @@ replace_scheduler("    handlers.emplace(id,"
     "    logEeIrqRegistration(dmac,cause,handler,argument,gp);\n    handlers.emplace(id,")
 replace_scheduler("    case EeEventType::VBlankStart:\n        ++m_vsyncTick;"
     "    case EeEventType::VBlankStart:\n        drakengard::firmwareIopVideoEvent(true);\n        ++m_vsyncTick;")
+replace_scheduler("        m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);"
+    "        drakengard::captureGsVBlank(m_runtime.gs(), m_vsyncTick);\n        m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);")
 replace_scheduler("    case EeEventType::VBlankEnd:\n        dispatchIrq(false, 3u);"
     "    case EeEventType::VBlankEnd:\n        drakengard::firmwareIopVideoEvent(false);\n        dispatchIrq(false, 3u);")
 replace_scheduler("    std::sort(matching.begin(), matching.end(),"
@@ -31,7 +33,7 @@ replace_scheduler("    std::memcpy(m_rdram + physical, &value, sizeof(value));"
     "    auto* writer = currentThread();\n    drakengard::traceEeWatchedWrite(m_rdram, physical, sizeof(value), value, 0u, \"SCHEDULER32\", writer ? &writer->activeContext() : nullptr);\n    std::memcpy(m_rdram + physical, &value, sizeof(value));")
 set(scheduler_file "${CMAKE_BINARY_DIR}/private_cooperative_Scheduler.cpp")
 file(CONFIGURE OUTPUT "${scheduler_file}"
-    CONTENT "#include \"ee_device_safe_point.h\"\n#include \"ee_transfer_diagnostic.h\"\n${scheduler_source}" @ONLY)
+    CONTENT "#include \"ee_device_safe_point.h\"\n#include \"ee_transfer_diagnostic.h\"\n#include \"gs_vblank_capture.h\"\n${scheduler_source}" @ONLY)
 get_target_property(runtime_sources ps2_runtime SOURCES)
 list(FILTER runtime_sources EXCLUDE REGEX "/EeScheduler[.]cpp$")
 set_property(TARGET ps2_runtime PROPERTY SOURCES "${runtime_sources}")

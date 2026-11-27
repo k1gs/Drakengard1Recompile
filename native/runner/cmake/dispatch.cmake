@@ -40,7 +40,7 @@ if(runtime_diagnostic STREQUAL runtime_fatal_devices)
     message(FATAL_ERROR "Pinned guest dispatch target invocation changed")
 endif()
 string(REPLACE "    const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();"
-    "    const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();\n    drakengard::observeGsUiTick(currentTick);"
+    "    const uint64_t currentTick = rt->memory().gs().vsyncTick.load(std::memory_order_acquire);\n    drakengard::observeGsUiTick(currentTick);"
     runtime_tick_metric "${runtime_diagnostic}")
 if(runtime_tick_metric STREQUAL runtime_diagnostic)
     message(FATAL_ERROR "Pinned UploadFrame guest-tick metric point changed")
@@ -60,8 +60,12 @@ drakengard_replace_pinned(runtime_presentation_metric
     "host live GS frame upload")
 drakengard_replace_pinned(runtime_presentation_metric
     "        rt->gs().latchHostPresentationFrame();"
-    "        livePresenter.beforeLatch();\n        replayExport.arm(currentTick);\n        rt->gs().latchHostPresentationFrame();\n        replayExport.finish();\n        livePresenter.afterLatch();"
+    "        livePresenter.beforeLatch();\n        replayExport.arm(currentTick);\n        drakengard::gsLatchedHostTick = currentTick;\n        {\n            const drakengard::NativePhaseTime timing(drakengard::latchWallNanoseconds);\n            rt->gs().latchHostPresentationFrame();\n        }\n        replayExport.finish();\n        livePresenter.afterLatch();"
     "host GS frame replay export boundary")
+drakengard_replace_pinned(runtime_presentation_metric
+    "        s_lastPresentationTick = currentTick;"
+    "        s_lastPresentationTick = drakengard::gsLatchedHostTick;"
+    "remember the exact GS interval consumed by the window")
 drakengard_replace_pinned(runtime_presentation_metric
     "    drakengard::observeGsUiTick(currentTick);"
     "    static drakengard::GsFrameReplayExport replayExport;\n    drakengard::observeGsUiTick(currentTick);"
@@ -132,6 +136,8 @@ drakengard_replace_pinned(runtime_presentation_metric
     "    UnloadTexture(frameTex);\n    CloseWindow();"
     "    livePresenter.release();\n    framePresenter.release();\n    UnloadTexture(frameTex);\n    CloseWindow();"
     "host frame cleanup")
+include("${CMAKE_CURRENT_LIST_DIR}/gs_cpu_fifo.cmake")
+drakengard_fifo_runtime(runtime_presentation_metric)
 file(CONFIGURE OUTPUT "${runtime_file}"
     CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"gs_live_presenter.h\"\n#include \"capture/gs_frame_replay_export.h\"\n#include <exception>\n#include \"game_thread_guard.h\"\n#include \"kernel_functions.h\"\n#include \"firmware_functions.h\"\n#include \"strict_device_error.h\"\n#include \"sif_diagnostic.h\"\n#include \"sif_transport.h\"\n#include \"ee_transfer_diagnostic.h\"\n${runtime_presentation_metric}" @ONLY)
 set_source_files_properties("${runtime_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES

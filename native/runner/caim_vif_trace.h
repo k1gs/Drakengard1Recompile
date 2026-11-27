@@ -89,6 +89,7 @@ public:
         consuming=false;completed=true;queued=nullptr;
     }
     bool active() const { return consuming; }
+    bool capturesCurrentGifDraw() const noexcept { return gifActive; }
     template<class Registers> void unpack(bool after,uint32_t command,const Registers& regs,
                                          const uint8_t* source,uint32_t count,const uint8_t* vu,
                                          uint32_t vuBytes,bool complete) {

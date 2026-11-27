@@ -1,6 +1,10 @@
 #pragma once
 
 #include "runtime/gs/gs_types.h"
+#include "gs_indexed_snapshot.h"
+#include <functional>
+#include <stdexcept>
+#include <type_traits>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -11,15 +15,76 @@
 
 namespace drakengard {
 
+enum class GsSnapshotEncoding : uint8_t { Rgba, Palette4, Palette8 };
+
+struct GsSnapshotStorageKey {
+    const std::vector<uint8_t>* storage{};
+    uint16_t width{}, height{};
+    GsSnapshotEncoding encoding{};
+    bool operator==(const GsSnapshotStorageKey&) const = default;
+};
+
+struct GsSnapshotStorageHash {
+    std::size_t operator()(const GsSnapshotStorageKey& key) const noexcept {
+        auto shape = uint64_t(key.width) | (uint64_t(key.height) << 16) | (uint64_t(key.encoding) << 32);
+        const auto p = std::hash<const void*>{}(key.storage);
+        return p ^ (std::hash<uint64_t>{}(shape) + 0x9e3779b9u + (p << 6) + (p >> 2));
+    }
+};
+
+inline GsSnapshotEncoding gsLiveTextureEncoding(const GSDrawState& state, bool compact) {
+    if (!compact || !state.prim.tme) return GsSnapshotEncoding::Rgba;
+    const unsigned psm = state.context.tex0.psm;
+    if (psm != GS_PSM_T4 && psm != GS_PSM_T8) return GsSnapshotEncoding::Rgba;
+    if (!std::has_single_bit(state.textureWidth) || !std::has_single_bit(state.textureHeight) ||
+        state.textureWidth > 1024 || state.textureHeight > 1024) return GsSnapshotEncoding::Rgba;
+    const std::size_t count = std::size_t(state.textureWidth) * state.textureHeight;
+    const auto bits = psm == GS_PSM_T4 ? gsIndexedSnapshot::Bits::Four : gsIndexedSnapshot::Bits::Eight;
+    const auto size = gsIndexedSnapshot::packedBytes(count, bits);
+    if (!size || size >= count * 4) return GsSnapshotEncoding::Rgba;
+    return psm == GS_PSM_T4 ? GsSnapshotEncoding::Palette4 : GsSnapshotEncoding::Palette8;
+}
+
 struct GsTextureSnapshot {
-    enum class Status { Untextured, Decoded, Unsupported };
+    enum class Status { Untextured, Decoded, Unsupported, OutsideScissor };
     GSPrimitiveBatch batch;
     Status status;
-    std::shared_ptr<const std::vector<uint8_t>> rgba; // GS (0,0) first, then row-major RGBA bytes.
+    std::shared_ptr<const std::vector<uint8_t>> rgba; // Immutable contiguous payload; encoding describes its row-major pixels.
     bool matchesVram = false;
+    GsSnapshotEncoding encoding = GsSnapshotEncoding::Rgba;
 
-    std::span<const uint8_t> pixels() const noexcept {
+    GsSnapshotStorageKey storageKey() const noexcept {
+        return {rgba.get(), batch.state.textureWidth, batch.state.textureHeight, encoding};
+    }
+    std::span<const uint8_t> storedBytes() const noexcept {
         return rgba ? std::span<const uint8_t>(*rgba) : std::span<const uint8_t>{};
+    }
+    bool validTexturePayload() const noexcept {
+        const auto& s = batch.state;
+        if (!s.prim.tme) return status == Status::Untextured && storedBytes().empty() && encoding == GsSnapshotEncoding::Rgba;
+        if (status != Status::Decoded || !rgba || !s.textureWidth || !s.textureHeight ||
+            s.textureWidth > 1024 || s.textureHeight > 1024) return false;
+        const auto count = std::size_t(s.textureWidth) * s.textureHeight;
+        if (encoding == GsSnapshotEncoding::Rgba) return rgba->size() == count * 4;
+        if (matchesVram || gsLiveTextureEncoding(s, true) != encoding) return false;
+        const bool four = encoding == GsSnapshotEncoding::Palette4;
+        const auto bits = four ? gsIndexedSnapshot::Bits::Four : gsIndexedSnapshot::Bits::Eight;
+        return rgba->size() == gsIndexedSnapshot::packedBytes(count, bits) &&
+               !(four && (count & 1) && (rgba->back() & 0xf0));
+    }
+    std::span<const uint8_t> decodedPixels(std::vector<uint8_t>& scratch) const {
+        if (!validTexturePayload()) throw std::invalid_argument("Invalid GS texture snapshot payload");
+        if (encoding == GsSnapshotEncoding::Rgba) return storedBytes();
+        const auto& state = batch.state;
+        scratch.resize(std::size_t(state.textureWidth) * state.textureHeight * 4);
+        const auto bits = encoding == GsSnapshotEncoding::Palette4 ? gsIndexedSnapshot::Bits::Four : gsIndexedSnapshot::Bits::Eight;
+        if (!gsIndexedSnapshot::unpack(storedBytes(), bits, scratch)) throw std::invalid_argument("Invalid indexed GS texture snapshot");
+        return scratch;
+    }
+
+    // Only direct CT32 depth diagnostics and independent raw probes use this accessor.
+    std::span<const uint8_t> pixels() const noexcept {
+        return encoding == GsSnapshotEncoding::Rgba ? storedBytes() : std::span<const uint8_t>{};
     }
 };
 
@@ -45,8 +110,9 @@ private:
     const GsTextureSnapshotScope* previous;
 };
 
-template<class TextureCache, class Sample>
-GsTextureSnapshot snapshotGsTexture(const GSPrimitiveBatch& batch, TextureCache& cache, Sample sample) {
+template<class TextureCache, class Sample, class Lookup>
+GsTextureSnapshot snapshotGsTexture(const GSPrimitiveBatch& batch, const TextureCache& cache,
+                                   const uint8_t* vram, Sample sample, GsSnapshotEncoding encoding, Lookup lookup) {
     using Status = GsTextureSnapshot::Status;
     GsTextureSnapshot result{batch, Status::Untextured, {}};
     if (!batch.state.prim.tme) return result;
@@ -64,24 +130,47 @@ GsTextureSnapshot snapshotGsTexture(const GSPrimitiveBatch& batch, TextureCache&
         return result;
     }
 
-    auto point = state;
-    point.prim.fst = true;
-    point.linearFilter = false;
-    point.context.clamp = 0;
-    auto pixels = std::make_shared<std::vector<uint8_t>>(std::size_t(width) * height * 4);
 
-    // Reuse the live sampler and loaded CLUT. Reading extra pages for the
-    // snapshot must not evict the page that the next software draw observes.
-    const struct RestoreCache {
-        TextureCache& current;
-        TextureCache saved;
-        ~RestoreCache() { current = saved; }
-    } restore{cache, cache};
+    // Submit holds the VRAM lock. Only the first page can contain stale
+    // texels: a miss replaces the single cached page with current VRAM.
+    // Walk later pages directly, leaving the CPU sampler's cache untouched.
+    auto snapshotCache = cache;
+    const uint8_t* firstPage = nullptr;
+    uint32_t firstPageBase = 0;
+    bool leftFirstPage = false;
+    const auto readCached = [&](uint32_t address) {
+        constexpr auto pageMask = uint32_t(TextureCache::kPageSize - 1);
+        const auto page = address & ~pageMask;
+        if (!firstPage) {
+            firstPageBase = page;
+            firstPage = snapshotCache.Resolve(vram, page);
+        }
+        leftFirstPage |= page != firstPageBase;
+        return leftFirstPage ? vram + address : firstPage + (address & pageMask);
+    };
+    if constexpr (!std::is_same_v<Lookup, std::nullptr_t>) {
+        if (encoding != GsSnapshotEncoding::Rgba) {
+            const auto bits = encoding == GsSnapshotEncoding::Palette4 ? gsIndexedSnapshot::Bits::Four : gsIndexedSnapshot::Bits::Eight;
+            const auto shift = std::countr_zero(width);
+            auto stored = gsIndexedSnapshot::capture(std::size_t(width) * height, bits, [&](std::size_t i) {
+                return sample(unsigned(i) & (width - 1), unsigned(i) >> shift, readCached, false).first;
+            }, lookup);
+            if (!stored) {
+                result.status = Status::Unsupported;
+                return result;
+            }
+            result.rgba = std::make_shared<const std::vector<uint8_t>>(std::move(*stored));
+            result.status = Status::Decoded;
+            result.encoding = encoding;
+            return result;
+        }
+    }
+    auto pixels = std::make_shared<std::vector<uint8_t>>(std::size_t(width) * height * 4);
     auto* rgba = pixels->data();
     result.matchesVram = tex.psm == GS_PSM_CT32;
     for (unsigned y = 0; y < height; ++y) {
         for (unsigned x = 0; x < width; ++x) {
-            const auto [texel, current] = sample(point, uint16_t(x * 16), uint16_t(y * 16), result.matchesVram);
+            const auto [texel, current] = sample(x, y, readCached, result.matchesVram);
             result.matchesVram &= current;
             for (unsigned shift = 0; shift < 32; shift += 8) *rgba++ = uint8_t(texel >> shift);
         }
@@ -89,6 +178,12 @@ GsTextureSnapshot snapshotGsTexture(const GSPrimitiveBatch& batch, TextureCache&
     result.status = Status::Decoded;
     result.rgba = std::move(pixels);
     return result;
+}
+
+template<class TextureCache, class Sample>
+GsTextureSnapshot snapshotGsTexture(const GSPrimitiveBatch& batch, const TextureCache& cache,
+                                   const uint8_t* vram, Sample sample) {
+    return snapshotGsTexture(batch, cache, vram, sample, GsSnapshotEncoding::Rgba, nullptr);
 }
 
 }

@@ -8,6 +8,36 @@
 #endif
 
 namespace drakengard {
+// FST weights are exact multiples of 1/16. The largest two-dimensional
+// weighted sum plus the rounding bias is 255*256+128, which fits in 16 bits.
+inline uint32_t filterGsBilinearUv4(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11,
+                                    unsigned fx, unsigned fy) {
+#if defined(DRAKENGARD_GS_BILINEAR_SSE2)
+    const auto unpackRows = [](uint32_t top, uint32_t bottom) {
+        const auto bytes = _mm_unpacklo_epi32(_mm_cvtsi32_si128(static_cast<int>(top)),
+                                              _mm_cvtsi32_si128(static_cast<int>(bottom)));
+        return _mm_unpacklo_epi8(bytes, _mm_setzero_si128());
+    };
+    const auto left = unpackRows(c00, c01);
+    const auto right = unpackRows(c10, c11);
+    const auto rows = _mm_add_epi16(_mm_slli_epi16(left, 4),
+                                   _mm_mullo_epi16(_mm_sub_epi16(right, left), _mm_set1_epi16(static_cast<short>(fx))));
+    const auto bottom = _mm_srli_si128(rows, 8);
+    const auto weighted = _mm_add_epi16(_mm_slli_epi16(rows, 4),
+                                       _mm_mullo_epi16(_mm_sub_epi16(bottom, rows), _mm_set1_epi16(static_cast<short>(fy))));
+    const auto rounded = _mm_srli_epi16(_mm_add_epi16(weighted, _mm_set1_epi16(128)), 8);
+    return static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(rounded, _mm_setzero_si128())));
+#else
+    uint32_t result = 0;
+    for (unsigned shift = 0; shift != 32; shift += 8) {
+        const auto top = ((c00 >> shift) & 255u) * (16 - fx) + ((c10 >> shift) & 255u) * fx;
+        const auto bottom = ((c01 >> shift) & 255u) * (16 - fx) + ((c11 >> shift) & 255u) * fx;
+        result |= ((top * (16 - fy) + bottom * fy + 128) >> 8) << shift;
+    }
+    return result;
+#endif
+}
+
 // Keep the scalar operation order and lround's half-away-from-zero rule.
 inline uint32_t filterGsBilinearScalar(uint32_t c00, uint32_t c10, uint32_t c01,
                                      uint32_t c11, float fx, float fy) {
