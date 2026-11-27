@@ -24,9 +24,9 @@ class SourceOnlyPublicTree(unittest.TestCase):
         self.assertTrue(content_errors("README.md", b"\x89PNG\0\xff"))
 
     def test_only_exact_reviewed_image_content_is_accepted(self):
-        name = "assets/progress/native-scene-hud.png"
+        name = "assets/screenshots/radar-and-message.png"
         self.assertTrue(allowed_path(name))
-        self.assertFalse(allowed_path("assets/progress/other.png"))
+        self.assertFalse(allowed_path("assets/screenshots/other.png"))
         data = b"\x89PNG\r\n\x1a\nsynthetic gate fixture"
         with patch.dict(REVIEWED_IMAGES, {name: hashlib.sha256(data).hexdigest()}):
             self.assertEqual(content_errors(name, data), [])

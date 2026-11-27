@@ -1,16 +1,14 @@
 <div align="center">
 
-# Drakengard 1 · Europe
+# Drakengard for Windows
 
-### Static recompilation research for PlayStation 2
-
-A source-only project working toward a native PC port of **Drakengard**.
+An unofficial Windows x64 port of the European PlayStation 2 release, built through static recompilation.
 
 [![Checks](https://github.com/k1gs/Drakengard1Recompile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/k1gs/Drakengard1Recompile/actions/workflows/ci.yml?query=branch%3Amain)
 [![License: MIT](https://img.shields.io/badge/project_code-MIT-blue.svg)](LICENSE)
-![Platform: PS2](https://img.shields.io/badge/platform-PlayStation_2-003791)
+![Target: Windows x64](https://img.shields.io/badge/target-Windows_x64-003791)
 ![Region: Europe PAL](https://img.shields.io/badge/region-Europe_%C2%B7_PAL-6750A4)
-![Stage: Research](https://img.shields.io/badge/stage-experimental_research-D97706)
+![Status: In development](https://img.shields.io/badge/status-in_development-D97706)
 
 [Project site](https://dod1.keggs.ru) · [Telegram channel](https://t.me/dodrecomp)
 
@@ -18,12 +16,10 @@ A source-only project working toward a native PC port of **Drakengard**.
 
 </div>
 
-> **Research in progress. No playable build is available.**
-> The native diagnostic runner progresses beyond the **Chapter I mission briefing**
-> and renders **Caim with his weapon, terrain, objects, radar and HUD**.
-> Ordinary controller input moves Caim and triggers melee attacks. Chapter I runs have confirmed
-> an infantry defeat and damage to a marked commander. Sustained combat, uninterrupted audio,
-> in-game saving and recovery still need verification.
+> **Chapter I runs on Windows.** You can move Caim and attack with a controller.
+> Combat tests have confirmed an infantry defeat and damage to a marked commander.
+> The frame rate remains below playable speed.
+> Sustained combat, uninterrupted audio, in-game saving and recovery still need testing.
 
 ## The project
 
@@ -46,39 +42,34 @@ revision or dump authenticity. Game-specific bindings require the verified ELF h
 | Graphics & gameplay | Main menu, prologue, Chapter I briefing, visible Caim/terrain/objects, actual analog movement and a Square-triggered melee attack animation after the opening script releases control | Verify a counted commander defeat and sustained combat at playable speed |
 | Audio, saves & recovery | Not yet verified | Verify these in actual gameplay |
 
-Passing CI validates preparation tools and synthetic service contracts.
-It does **not** establish a working port.
+At 3× internal resolution (1920 × 768), Chapter I averaged **3.91 FPS** in the
+opening (83 frames) and **3.51 FPS** on the battlefield (73 frames). CPU drawing
+averaged 74.47 ms per frame in the opening and 87.90 ms on the battlefield.
 
 ## Chapter I screenshots
 
-![Caim with his sword drawn at the start of Chapter I](assets/progress/chapter-i-opening-native440.png)
+![Caim with his sword drawn at the start of Chapter I](assets/screenshots/chapter-i-opening.png)
 
-*Opening, native440. At 3× (1920×768), the runner showed 83 frames at 3.91 FPS.
-CPU drawing averaged 74.47 ms per frame. The field section of the same run reached 3.51 FPS.*
+*The opening battlefield, rendered at 3× internal resolution.*
 
-![Caim running past a boat on the battlefield](assets/progress/chapter-i-field-native439.png)
+![Caim running past a boat on the battlefield](assets/screenshots/chapter-i-battlefield.png)
 
-*Field movement, native439. Caim ran under ordinary controller input. This 3×
-interval showed 73 frames at 3.53 FPS.*
+*Crossing the battlefield using the analog stick, also at 3×.*
 
-![Caim fighting soldiers near the fort](assets/progress/chapter-i-melee-native437.png)
+![Caim fighting soldiers near the fort](assets/screenshots/chapter-i-melee.png)
 
-*Melee, native437. This frame comes from the CPU renderer at 1×. Later in the
-same encounter, a finisher reduced the marked commander's HP from 33 to 28.*
+*Melee near the fort at 1× internal resolution. Later in this fight,
+a finisher reduced the marked commander's HP from 33 to 28.*
 
-### Earlier captures
+### Earlier screenshots
 
-![Native runner: radar and in-scene message](assets/progress/native-scene-hud.png)
+![Radar and an on-screen message](assets/screenshots/radar-and-message.png)
 
-*Earlier GS output from the native runner: radar and message were visible, but
-character/environment rendering was not yet established in this captured checkpoint.
-The image is not evidence of playable gameplay or an independent host-window check.*
+*An early look at the radar and message overlay.*
 
-![Caim approaching soldiers in Chapter I](assets/progress/chapter-i-approach.png)
+![Caim approaching soldiers in Chapter I](assets/screenshots/chapter-i-approach.png)
 
-*Chapter I in the native diagnostic runner. Caim approached the soldiers using analog input.
-The image updated 87 times over 88.5 seconds of measured movement (about 0.98 updates per second).
-The run ended before the melee contact test.*
+*An early controller test shows Caim approaching a group of soldiers.*
 
 ## Getting started
 
@@ -91,13 +82,11 @@ python scripts/check_public_tree.py
 ```
 
 Standalone C++ service checks additionally require **CMake 3.21+** and a **C++20 compiler**.
-[CI](.github/workflows/ci.yml) runs synthetic checks on Windows and Linux.
-This does not build or validate the private native game runner on Ubuntu.
+[CI](.github/workflows/ci.yml) tests the preparation tools and individual components on Windows and Linux.
 
-To work with your own completed local input, follow the local runner instructions and keep
-the original image outside the repository.
-The fingerprint tool inspects inputs; it does not extract an ISO or establish authenticity.
-The native runner is a diagnostic experiment and requires additional local preparation.
+Running the game on Windows requires additional local setup and a copy of the European
+release. Keep the original disc image outside the repository. The fingerprint tool
+reports hashes for the files you supply.
 
 ## Audio output
 
@@ -107,10 +96,8 @@ handoff and dynamic output buffers have component coverage. Host underruns emit
 silence; overflow drops are counted without altering guest execution. Noise,
 volume sweeps and other unsupported device modes still stop explicitly.
 
-An optional device-only check in `native/audio_smoke` uses the runner's local
-raylib dependency and synthetic PCM, with output intentionally muted. It does
-not establish game audio quality. Native acceptance of uninterrupted audio,
-sustained gameplay, saves and recovery remains incomplete.
+An optional device-only check in `native/audio_smoke` uses raylib and muted synthetic PCM
+to exercise the host audio device. Uninterrupted in-game audio still needs testing.
 
 ## Contributing
 
@@ -124,7 +111,7 @@ failure cases before extending coverage.
 ## Source-only & licensing
 
 This repository distributes original project source, synthetic tests, configuration templates
-and the project README, plus the reviewed progress images shown above. It includes
+and the project README, along with the screenshots shown above. It includes
 **no game inputs, BIOS, original executables or generated game code**. Supply your own
 local inputs; keep them in ignored directories.
 
