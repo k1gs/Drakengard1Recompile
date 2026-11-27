@@ -14,15 +14,16 @@ A source-only project working toward a native PC port of **Drakengard**.
 
 [Project site](https://dod1.keggs.ru) · [Telegram channel](https://t.me/dodrecomp)
 
-[Progress](#progress) · [Getting started](#getting-started)
+[Progress](#progress) · [Screenshots](#chapter-i-screenshots) · [Getting started](#getting-started)
 
 </div>
 
 > **Research in progress. No playable build is available.**
 > The native diagnostic runner progresses beyond the **Chapter I mission briefing**
 > and renders **Caim with his weapon, terrain, objects, radar and HUD**.
-> Analog character movement and a rendered melee attack animation are verified in bounded diagnostic runs.
-> Hits, combat, audio, saves and recovery are not yet verified.
+> Ordinary controller input moves Caim and triggers melee attacks. Chapter I runs have confirmed
+> an infantry defeat and damage to a marked commander. Sustained combat, uninterrupted audio,
+> in-game saving and recovery still need verification.
 
 ## The project
 
@@ -42,11 +43,30 @@ revision or dump authenticity. Game-specific bindings require the verified ELF h
 | EE ↔ IOP | Guest-owned reboot, two actual BOOTEND stores and SIF transfers | Broader device and service coverage |
 | Guest modules & input | Original IOP modules execute; SIO2 accepts ordinary button presses/releases and menu selections | Broader controller coverage and in-game validation |
 | Disc services | 226 CDVD transfers and 5,997,856 bytes read from the verified ISO | Validate later disc operations |
-| Graphics & gameplay | Main menu, prologue, Chapter I briefing, visible Caim/terrain/objects, actual analog movement and a Square-triggered melee attack animation after the opening script releases control | Verify hits, combat and sustained gameplay |
+| Graphics & gameplay | Main menu, prologue, Chapter I briefing, visible Caim/terrain/objects, actual analog movement and a Square-triggered melee attack animation after the opening script releases control | Verify a counted commander defeat and sustained combat at playable speed |
 | Audio, saves & recovery | Not yet verified | Verify these in actual gameplay |
 
 Passing CI validates preparation tools and synthetic service contracts.
 It does **not** establish a working port.
+
+## Chapter I screenshots
+
+![Caim with his sword drawn at the start of Chapter I](assets/progress/chapter-i-opening-native440.png)
+
+*Opening, native440. At 3× (1920×768), the runner showed 83 frames at 3.91 FPS.
+CPU drawing averaged 74.47 ms per frame. The field section of the same run reached 3.51 FPS.*
+
+![Caim running past a boat on the battlefield](assets/progress/chapter-i-field-native439.png)
+
+*Field movement, native439. Caim ran under ordinary controller input. This 3×
+interval showed 73 frames at 3.53 FPS.*
+
+![Caim fighting soldiers near the fort](assets/progress/chapter-i-melee-native437.png)
+
+*Melee, native437. This frame comes from the CPU renderer at 1×. Later in the
+same encounter, a finisher reduced the marked commander's HP from 33 to 28.*
+
+### Earlier captures
 
 ![Native runner: radar and in-scene message](assets/progress/native-scene-hud.png)
 

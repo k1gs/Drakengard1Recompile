@@ -10,6 +10,12 @@ ROOT_FILES = {"README.md", "LICENSE",
 REVIEWED_IMAGES = {
     "assets/progress/chapter-i-approach.png":
         "f6069394cc0dea021c5124a5682acbcef5e432ccdb4bb5424c87214f45cdd62b",
+    "assets/progress/chapter-i-opening-native440.png":
+        "e6d224a82d5aa8612a3829a6b8f08f174ee46a02962340673fc53ff05c32118f",
+    "assets/progress/chapter-i-field-native439.png":
+        "4a392bc21f9444061b1ce88dde1978b9cc5cb4c5d23d4b29789e44ce6de1e4fe",
+    "assets/progress/chapter-i-melee-native437.png":
+        "c6d3fca50b4a252dc90402a97dce606781613e4c4125b8e0e44360cb818c9083",
     "assets/progress/native-scene-hud.png":
         "241db09b52f90e889b8fc9cd60066190120c8e4038d82a2e36e7f3bb2f4c78e3",
 }
