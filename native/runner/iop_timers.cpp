@@ -1,4 +1,5 @@
 #include "iop_timers.h"
+#include <algorithm>
 #include <stdexcept>
 
 namespace drakengard {
@@ -39,12 +40,13 @@ void IopTimers::rearm(Timer& timer) {
 
 uint32_t IopTimers::read(uint32_t address, unsigned bytes) {
     if (!supports(address, bytes, false)) throw std::runtime_error("Unsupported IOP timer read register/width");
+    materialize();
     auto& timer = m_timers[index(address)];
     uint32_t value = 0;
     switch (address & 15) {
     case 0: value = static_cast<uint32_t>(timer.count); break;
     case 2: value = static_cast<uint32_t>(timer.count >> 16); break;
-    case 4: value = timer.mode; rearm(timer); break;
+    case 4: value = timer.mode; rearm(timer); schedule(); break;
     case 8: value = timer.target; break;
     case 10: value = timer.target >> 16; break;
     }
@@ -53,6 +55,7 @@ uint32_t IopTimers::read(uint32_t address, unsigned bytes) {
 
 void IopTimers::write(uint32_t address, unsigned bytes, uint32_t value) {
     if (!supports(address, bytes, true)) throw std::runtime_error("Unsupported IOP timer write register/width");
+    materialize();
     const unsigned number = index(address);
     auto& timer = m_timers[number];
     if (bytes == 2) value &= 0xffffu;
@@ -73,7 +76,7 @@ void IopTimers::write(uint32_t address, unsigned bytes, uint32_t value) {
         timer.mode = nextMode | (timer.mode & 0x1c00u);
         if (!pending) rearm(timer);
         timer.count = 0; timer.armed = true;
-        timer.fraction = static_cast<uint32_t>(m_cycles % divider(number, timer.mode));
+        timer.prescaleMask = divider(number, timer.mode) - 1;
         break;
     }
     case 8:
@@ -81,6 +84,7 @@ void IopTimers::write(uint32_t address, unsigned bytes, uint32_t value) {
         timer.armed = timer.target > timer.count;
         break;
     }
+    schedule();
 }
 
 bool IopTimers::fire(Timer& timer, bool overflow) {
@@ -97,7 +101,61 @@ bool IopTimers::fire(Timer& timer, bool overflow) {
     return triggered;
 }
 
-uint32_t IopTimers::advance(uint32_t cycles) {
+void IopTimers::materialize() {
+    if (!deferred) return;
+    const uint64_t start = m_cycles - deferred;
+    for (auto& timer : m_timers) {
+        if (timer.irqRepeat && !timer.irqToggle) timer.mode |= InterruptEnable;
+        if ((timer.mode & 1) && !(timer.mode & 2)) {
+            if (timer.mode & 4) timer.count = 0;
+            continue;
+        }
+        if (timer.recurringTarget) {
+            if ((timer.mode & 0x10) && timer.irqRepeat) timer.mode &= ~InterruptEnable;
+            if (timer.target == 1) continue; // One increment and one subtraction per tick.
+        }
+        // Dividers use the phase of the shared IOP clock, even across writes.
+        timer.count += ((start & timer.prescaleMask) + deferred) / (timer.prescaleMask + 1u);
+    }
+    deferred = 0;
+}
+
+void IopTimers::schedule() {
+    uint64_t quiet = 1000000;
+    togglesEveryCycle = false;
+    recurringIrqs = 0;
+    for (unsigned number = 0; number < m_timers.size(); ++number) {
+        auto& timer = m_timers[number];
+        timer.recurringTarget = false;
+        if ((timer.mode & 1) && !(timer.mode & 2)) continue;
+        if (timer.armed && (timer.mode & 8) && timer.target <= 1 && !timer.prescaleMask) {
+            if (timer.irqToggle) {
+                // The interrupt latch can change polarity on each tick.
+                togglesEveryCycle = true;
+                quietRemaining = 0;
+                return;
+            }
+            // After the first edge the target flag stays set until a mode
+            // read/write. Pulse IRQs recur each tick; one-shot IRQs stay spent.
+            if (timer.mode & TargetFlag) {
+                timer.recurringTarget = true;
+                if ((timer.mode & 0x10) && timer.irqRepeat) recurringIrqs |= 1u << Irqs[number];
+                if (timer.target == 1) continue;
+            }
+        }
+        uint64_t ticks = modulus(number) - timer.count;
+        if (timer.armed && !timer.recurringTarget) {
+            const uint64_t untilTarget = timer.target > timer.count ? timer.target - timer.count : 1;
+            ticks = std::min(ticks, untilTarget);
+        }
+        const auto divisor = timer.prescaleMask + 1u;
+        const auto untilEdge = ticks * divisor - (m_cycles & timer.prescaleMask);
+        quiet = std::min(quiet, untilEdge - 1);
+    }
+    quietRemaining = static_cast<uint32_t>(quiet);
+}
+
+uint32_t IopTimers::advanceDense(uint32_t cycles) {
     if (cycles > 1000000) throw std::runtime_error("IOP timer cycle step exceeds bounded model input");
     uint32_t events = 0;
     for (uint32_t step = 0; step < cycles; ++step) {
@@ -106,12 +164,12 @@ uint32_t IopTimers::advance(uint32_t cycles) {
             auto& timer = m_timers[number];
             if (timer.irqRepeat && !timer.irqToggle) timer.mode |= InterruptEnable;
             if ((timer.mode & 1) && !(((timer.mode >> 1) & 3) & 1)) {
-                timer.fraction = static_cast<uint32_t>(m_cycles % divider(number, timer.mode));
                 if (((timer.mode >> 1) & 3) == 2) timer.count = 0;
                 continue;
             }
-            if (++timer.fraction < divider(number, timer.mode)) continue;
-            timer.fraction = 0;
+            // All divisors are powers of two and phase is relative to the
+            // shared clock, including after mode writes and while gated.
+            if (m_cycles & timer.prescaleMask) continue;
             ++timer.count;
             if (timer.armed && timer.count >= timer.target) {
                 if ((timer.mode & 0x10) && fire(timer, false)) events |= 1u << Irqs[number];
@@ -127,5 +185,25 @@ uint32_t IopTimers::advance(uint32_t cycles) {
         }
     }
     return events;
+}
+
+uint32_t IopTimers::advanceThroughEvent(uint32_t cycles) {
+    if (cycles > 1000000) throw std::runtime_error("IOP timer cycle step exceeds bounded model input");
+    uint32_t events = 0;
+    while (cycles > quietRemaining) {
+        if (togglesEveryCycle) return events | advanceDense(cycles);
+        if (quietRemaining) events |= recurringIrqs;
+        cycles -= quietRemaining;
+        m_cycles += quietRemaining;
+        deferred += quietRemaining;
+        materialize();
+        events |= advanceDense(1);
+        --cycles;
+        schedule();
+    }
+    m_cycles += cycles;
+    deferred = cycles;
+    quietRemaining -= cycles;
+    return cycles ? events | recurringIrqs : events;
 }
 }
