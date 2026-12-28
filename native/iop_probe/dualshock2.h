@@ -14,6 +14,8 @@ struct VirtualPadInput {
     uint16_t buttons{0xffff}; // Active low, sampled from the host input producer.
     std::array<uint8_t,4> axes{0x7f,0x7f,0x7f,0x7f}; // RX,RY,LX,LY.
     std::array<uint8_t,12> pressure{};
+    // Only axes driven by real keyboard input can be retained across polls.
+    std::array<uint8_t,4> keyboardAxes{0x7f,0x7f,0x7f,0x7f};
 };
 
 // Packet-level device, independent of SIO2 transport and host APIs. Protocol facts

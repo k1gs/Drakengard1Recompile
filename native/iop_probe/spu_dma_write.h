@@ -131,6 +131,19 @@ class SpuDmaWrite {
     }
 public:
     SpuDmaWrite(SpuRamWritePort& memory,SpuQuiescentControl& state):ram(memory),control(state) {}
+    bool anyAdmaActive() const noexcept {
+        return (transfers[0].active && transfers[0].automatic) ||
+               (transfers[1].active && transfers[1].automatic) ||
+               inputs[0].pendingBytes != 0u || inputs[1].pendingBytes != 0u;
+    }
+    bool anyPlainActive() const noexcept {
+        return (transfers[0].active && !transfers[0].automatic) ||
+               (transfers[1].active && !transfers[1].automatic);
+    }
+    bool anyUnstartedStartBit(const ps2x::iop::detail::IopMemory& memory) const noexcept {
+        return (!transfers[0].active && (memory.read32(0x1f8010c8) & 0x01000000u)) ||
+               (!transfers[1].active && (memory.read32(0x1f801508) & 0x01000000u));
+    }
     void bindSampleClock() {
         if (sampleClockBound) throw std::runtime_error("SPU input sample clock already bound");
         sampleClockBound=true;

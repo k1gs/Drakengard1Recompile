@@ -17,7 +17,7 @@ endif()
 set(memory_original "#include \"ee_spr_diagnostic.h\"\n${memory_spr_read}")
 set(empty_gif_anchor "            if (tryProcessScratchpadDma(channelBase, value))")
 string(REPLACE "${empty_gif_anchor}"
-    "            if (channelBase==0x1000a000u) {\n                if (auto empty=inspectEmptyGifChain({m_rdram,PS2_RAM_SIZE},value,m_ioRegisters[channelBase+0x30])) {\n                    m_ioRegisters[channelBase]=(value&0xffffu)|(empty->tag&0xffff0000u);\n                    m_ioRegisters[channelBase+0x10]=empty->madr;\n                    m_ioRegisters[channelBase+0x20]=0;\n                    m_ioRegisters[channelBase+0x30]=empty->tadr;\n                    completeDmacChannel(channelBase,2u);\n                    std::cerr << \"[empty-gif-chain-complete] tags=\" << empty->retired << \" tadr=0x\" << std::hex << empty->tadr << std::dec << '\\n';\n                    return true;\n                }\n            }\n${empty_gif_anchor}"
+    "            if (channelBase==0x1000a000u) {\n                if (auto empty=inspectEmptyGifChain({m_rdram,PS2_RAM_SIZE},value,m_ioRegisters[channelBase+0x30])) {\n                    m_ioRegisters[channelBase]=(value&0xffffu)|(empty->tag&0xffff0000u);\n                    m_ioRegisters[channelBase+0x10]=empty->madr;\n                    m_ioRegisters[channelBase+0x20]=0;\n                    m_ioRegisters[channelBase+0x30]=empty->tadr;\n                    completeDmacChannel(channelBase,2u);\n                    if (drakengard::dmaTraceEnabled())\n                        std::cerr << \"[empty-gif-chain-complete] tags=\" << empty->retired << \" tadr=0x\" << std::hex << empty->tadr << std::dec << '\\n';\n                    return true;\n                }\n            }\n${empty_gif_anchor}"
     memory_empty_gif "${memory_original}")
 if(memory_empty_gif STREQUAL memory_original)
     message(FATAL_ERROR "Pinned graphics DMA start contract changed")
@@ -26,7 +26,7 @@ set(memory_original "${memory_empty_gif}")
 include("${REPO_ROOT}/native/runner/cmake/ipu.cmake")
 set(memory_entry "bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)\n{")
 string(REPLACE "${memory_entry}"
-    "${memory_entry}\n    diagnoseEeSifRegisterWrite(address, value);\n    diagnoseEeIpuWrite(address, value);\n    if (drakengard::eeIpuWrite(address, value)) return true;\n    if (drakengard::eeIntcWrite(address, value)) return true;\n    if (address == 0x1000c400u && (value & 0x100u) && drakengard::strictIopActive()) { const auto control = readIORegister(0x1000e000u); std::cerr << \"[strict-ee-dmac] d_ctrl=0x\" << std::hex << control << std::dec << '\\n'; if (!(control & 1u)) throw drakengard::StrictDeviceError(\"EE SIF1 DMA requires actual guest DMAE enable\"); }\n    if (drakengard::firmwareDmaWrite(address, value)) { if (drakengard::takeFirmwareDmaCompletion()) completeDmacChannel(0x1000c400u, 6u); return true; }\n    if (drakengard::cooperativeSifWrite(address, value)) return true;"
+    "${memory_entry}\n    diagnoseEeSifRegisterWrite(address, value);\n    diagnoseEeIpuWrite(address, value);\n    if (drakengard::eeIpuWrite(address, value)) return true;\n    if (drakengard::eeIntcWrite(address, value)) return true;\n    if (address == 0x1000c400u && (value & 0x100u) && drakengard::strictIopActive()) { const auto control = readIORegister(0x1000e000u); if (!(control & 1u) || drakengard::dmaTraceEnabled()) std::cerr << \"[strict-ee-dmac] d_ctrl=0x\" << std::hex << control << std::dec << '\\n'; if (!(control & 1u)) throw drakengard::StrictDeviceError(\"EE SIF1 DMA requires actual guest DMAE enable\"); }\n    if (drakengard::firmwareDmaWrite(address, value)) { if (drakengard::takeFirmwareDmaCompletion()) completeDmacChannel(0x1000c400u, 6u); return true; }\n    if (drakengard::cooperativeSifWrite(address, value)) return true;"
     memory_traced "${memory_original}")
 if(memory_traced STREQUAL memory_original)
     message(FATAL_ERROR "Pinned EE memory register-write entry changed")
@@ -77,12 +77,116 @@ drakengard_replace_pinned(memory_real_status
     "                            m_pendingGifTransfers.push_back(std::move(pt));"
     "                            drakengard::queueGsDmaSource(pt.chainData.data(),pt.chainData.size());\n                            m_pendingGifTransfers.push_back(std::move(pt));"
     "GIF source queue identity")
+drakengard_replace_pinned(memory_real_status
+    "    constexpr uint32_t kEeTimerModeOvff = 1u << 11;\n    constexpr uint64_t kEeClockHz = 294912000ull;"
+    "    constexpr uint32_t kEeTimerModeOvff = 1u << 11;\n    std::atomic<bool> g_gifStatFqcDirty{true};\n    constexpr uint64_t kEeClockHz = 294912000ull;"
+    "EE timer GIF_STAT dirty flag")
+drakengard_replace_pinned(memory_real_status
+    [=[    constexpr uint32_t kGifStat = 0x10003020u;
+    constexpr uint32_t kGifFqcMask = 0x1F000000u;
+    auto gifStatIt = m_ioRegisters.find(kGifStat);
+    if (gifStatIt != m_ioRegisters.end())
+        gifStatIt->second &= ~kGifFqcMask;
+
+    uint32_t interruptMask = 0u;
+    for (size_t index = 0; index < m_eeTimers.size(); ++index)
+    {
+        EeTimer &timer = m_eeTimers[index];
+        if ((timer.mode & kEeTimerModeCue) == 0u)
+        {
+            continue;
+        }
+
+        const uint64_t clockHz = kEeTimerClockHz[timer.mode & kEeTimerModeClksMask];
+        const uint64_t wholeSeconds = eeCycles / kEeClockHz;
+        const uint64_t remainingCycles = eeCycles % kEeClockHz;
+        const uint64_t scaled = remainingCycles * clockHz + timer.clockRemainder;
+        const uint64_t ticks = wholeSeconds * clockHz + scaled / kEeClockHz;
+        timer.clockRemainder = scaled % kEeClockHz;
+        if (ticks == 0u)
+        {
+            continue;
+        }]=]
+    [=[    if (g_gifStatFqcDirty.load(std::memory_order_relaxed))
+    {
+        g_gifStatFqcDirty.store(false, std::memory_order_relaxed);
+        constexpr uint32_t kGifStat = 0x10003020u;
+        constexpr uint32_t kGifFqcMask = 0x1F000000u;
+        auto gifStatIt = m_ioRegisters.find(kGifStat);
+        if (gifStatIt != m_ioRegisters.end())
+            gifStatIt->second &= ~kGifFqcMask;
+    }
+
+    uint32_t interruptMask = 0u;
+    for (size_t index = 0; index < m_eeTimers.size(); ++index)
+    {
+        EeTimer &timer = m_eeTimers[index];
+        if ((timer.mode & kEeTimerModeCue) == 0u)
+        {
+            continue;
+        }
+
+        const uint32_t clks = timer.mode & kEeTimerModeClksMask;
+        uint64_t ticks = 0u;
+        if (eeCycles < kEeClockHz)
+        {
+            if (clks == 0u)
+            {
+                ticks = eeCycles >> 1u;
+                uint64_t rem = timer.clockRemainder + ((eeCycles & 1u) ? 147456000ull : 0ull);
+                if (rem >= kEeClockHz) { rem -= kEeClockHz; ++ticks; }
+                timer.clockRemainder = rem;
+            }
+            else if (clks == 1u)
+            {
+                ticks = eeCycles >> 5u;
+                uint64_t rem = timer.clockRemainder + (eeCycles & 31u) * 9216000ull;
+                if (rem >= kEeClockHz) { rem -= kEeClockHz; ++ticks; }
+                timer.clockRemainder = rem;
+            }
+            else if (clks == 2u)
+            {
+                ticks = eeCycles >> 9u;
+                uint64_t rem = timer.clockRemainder + (eeCycles & 511u) * 576000ull;
+                if (rem >= kEeClockHz) { rem -= kEeClockHz; ++ticks; }
+                timer.clockRemainder = rem;
+            }
+            else
+            {
+                const uint64_t scaled = eeCycles * 15734ull + timer.clockRemainder;
+                if (scaled < kEeClockHz)
+                {
+                    timer.clockRemainder = scaled;
+                    continue;
+                }
+                ticks = scaled / kEeClockHz;
+                timer.clockRemainder = scaled % kEeClockHz;
+            }
+        }
+        else
+        {
+            const uint64_t clockHz = kEeTimerClockHz[clks];
+            const uint64_t wholeSeconds = eeCycles / kEeClockHz;
+            const uint64_t remainingCycles = eeCycles % kEeClockHz;
+            const uint64_t scaled = remainingCycles * clockHz + timer.clockRemainder;
+            ticks = wholeSeconds * clockHz + scaled / kEeClockHz;
+            timer.clockRemainder = scaled % kEeClockHz;
+        }
+        if (ticks == 0u)
+        {
+            continue;
+        }]=]
+    "division-free EE timer advance")
+drakengard_replace_pinned(memory_real_status
+    "        uint32_t &gifStat = m_ioRegisters[kGifStat];\n        gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);"
+    "        uint32_t &gifStat = m_ioRegisters[kGifStat];\n        gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);\n        g_gifStatFqcDirty.store(true, std::memory_order_relaxed);"
+    "mark GIF_STAT dirty on queue update")
 include("${CMAKE_CURRENT_LIST_DIR}/caim_vif_trace.cmake")
 drakengard_trace_caim_memory(memory_real_status)
 include("${CMAKE_CURRENT_LIST_DIR}/gs_cpu_fifo.cmake")
 drakengard_fifo_memory(memory_real_status)
 file(CONFIGURE OUTPUT "${memory_file}"
-    CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"strict_device_error.h\"\n#include \"sif_diagnostic.h\"\n#include \"ipu_diagnostic.h\"\n#include \"iop_bridge.h\"\n#include \"empty_gif_chain.h\"\n${memory_real_status}" @ONLY)
+    CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"strict_device_error.h\"\n#include \"sif_diagnostic.h\"\n#include \"ipu_diagnostic.h\"\n#include \"iop_bridge.h\"\n#include \"empty_gif_chain.h\"\n#include \"dma_trace.h\"\n${memory_real_status}" @ONLY)
 set_source_files_properties("${memory_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib")
 get_target_property(runtime_sources ps2_runtime SOURCES)

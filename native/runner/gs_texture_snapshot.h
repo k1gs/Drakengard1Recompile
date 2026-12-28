@@ -119,12 +119,13 @@ GsTextureSnapshot snapshotGsTexture(const GSPrimitiveBatch& batch, const Texture
 
     const auto& state = batch.state;
     const auto& tex = state.context.tex0;
+    const bool direct = tex.psm == GS_PSM_CT32 || tex.psm == GS_PSM_CT24;
     const bool indexed = tex.psm == GS_PSM_T4 || tex.psm == GS_PSM_T8;
     const bool paletteSupported = tex.cpsm == GS_PSM_CT32 || tex.cpsm == GS_PSM_CT24 ||
                                   tex.cpsm == GS_PSM_CT16 || tex.cpsm == GS_PSM_CT16S;
     const auto width = state.textureWidth;
     const auto height = state.textureHeight;
-    if ((tex.psm != GS_PSM_CT32 && !(indexed && paletteSupported)) || ((state.context.tex1 >> 2) & 7) ||
+    if ((!direct && !(indexed && paletteSupported)) || ((state.context.tex1 >> 2) & 7) ||
         !std::has_single_bit(width) || !std::has_single_bit(height) || width > 1024 || height > 1024) {
         result.status = Status::Unsupported;
         return result;
@@ -133,17 +134,26 @@ GsTextureSnapshot snapshotGsTexture(const GSPrimitiveBatch& batch, const Texture
 
     // Submit holds the VRAM lock. Only the first page can contain stale
     // texels: a miss replaces the single cached page with current VRAM.
-    // Walk later pages directly, leaving the CPU sampler's cache untouched.
-    auto snapshotCache = cache;
+    // Avoid copying the 8 KB TexturePageCache when the cache is not holding a stale page.
+    constexpr auto pageMask = uint32_t(TextureCache::kPageSize - 1);
     const uint8_t* firstPage = nullptr;
     uint32_t firstPageBase = 0;
     bool leftFirstPage = false;
-    const auto readCached = [&](uint32_t address) {
-        constexpr auto pageMask = uint32_t(TextureCache::kPageSize - 1);
+    thread_local TextureCache snapshotCache;
+    bool snapshotCacheCopied = false;
+    const auto readCached = [&](uint32_t address) -> const uint8_t* {
         const auto page = address & ~pageMask;
         if (!firstPage) {
             firstPageBase = page;
+            if (!snapshotCacheCopied) {
+                snapshotCache = cache;
+                snapshotCacheCopied = true;
+            }
             firstPage = snapshotCache.Resolve(vram, page);
+            if (firstPage == vram + page || std::memcmp(firstPage, vram + page, TextureCache::kPageSize) == 0) {
+                leftFirstPage = true;
+                return vram + address;
+            }
         }
         leftFirstPage |= page != firstPageBase;
         return leftFirstPage ? vram + address : firstPage + (address & pageMask);
@@ -172,7 +182,8 @@ GsTextureSnapshot snapshotGsTexture(const GSPrimitiveBatch& batch, const Texture
         for (unsigned x = 0; x < width; ++x) {
             const auto [texel, current] = sample(x, y, readCached, result.matchesVram);
             result.matchesVram &= current;
-            for (unsigned shift = 0; shift < 32; shift += 8) *rgba++ = uint8_t(texel >> shift);
+            std::memcpy(rgba, &texel, 4);
+            rgba += 4;
         }
     }
     result.status = Status::Decoded;

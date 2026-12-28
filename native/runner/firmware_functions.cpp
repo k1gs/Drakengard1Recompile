@@ -1,4 +1,5 @@
 #include "firmware_functions.h"
+#include "dma_trace.h"
 #include "sparse_dispatch.h"
 #include "iop_bridge.h"
 #include "verify_input.h"
@@ -91,9 +92,10 @@ bool invokeFirmwareSifSyscall(uint8_t* ram, R5900Context* ctx, PS2Runtime* runti
     // Component-call harness, not a complete EE syscall exception/stack model.
     call.r[29] = _mm_set_epi64x(0, 0x8007f000u);
     call.r[31] = _mm_set_epi64x(0, 0xfffffffcu);
-    std::cerr << "[firmware-sif-syscall] number=0x" << std::hex << number
-              << " entry=0x" << address << " a0=0x" << getRegU32(ctx, 4)
-              << " a1=0x" << getRegU32(ctx, 5) << std::dec << '\n';
+    if (drakengard::dmaTraceEnabled())
+        std::cerr << "[firmware-sif-syscall] number=0x" << std::hex << number
+                  << " entry=0x" << address << " a0=0x" << getRegU32(ctx, 4)
+                  << " a1=0x" << getRegU32(ctx, 5) << std::dec << '\n';
     for (unsigned calls = 0; call.pc != 0xfffffffcu; ++calls) {
         if (calls >= 10000) throw drakengard::StrictDeviceError("Firmware SIF syscall dispatch bound exhausted");
         auto function = lookupFirmwareFunction(call.pc);
@@ -104,8 +106,9 @@ bool invokeFirmwareSifSyscall(uint8_t* ram, R5900Context* ctx, PS2Runtime* runti
     }
     // Stop/SetDChain are void; DMA ID/status calls take the original guest return.
     if (number == 0x76 || number == 0x77) ctx->r[2] = call.r[2];
-    std::cerr << "[firmware-sif-return] number=0x" << std::hex << number
-              << " value=0x" << getRegU32(ctx, 2) << std::dec << '\n';
+    if (drakengard::dmaTraceEnabled())
+        std::cerr << "[firmware-sif-return] number=0x" << std::hex << number
+                  << " value=0x" << getRegU32(ctx, 2) << std::dec << '\n';
     drakengard::advanceFirmwareIop();
     return true;
 }

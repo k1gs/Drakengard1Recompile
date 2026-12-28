@@ -22,6 +22,7 @@ public:
     size_t dmaSectorSize() const { return m_sectorSize; }
     bool pendingToc() const { return m_toc; }
     size_t drainToc(std::span<uint8_t> destination);
+    bool hasInterruptEdge() const noexcept { return m_edge; }
     bool takeInterruptEdge();
     void setClockSource(std::function<CdvdCalendar()> source) { m_clock = std::move(source); }
     void bindCardAuth(VirtualCardAuth& auth) { m_cardAuth = &auth; }

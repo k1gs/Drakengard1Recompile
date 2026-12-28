@@ -25,6 +25,7 @@ class QuiescentSio2 {
     VirtualPadInput input;
     uint16_t pendingButtons{}, previousReport{0xffff};
     std::array<uint8_t,4> previousAxes{127,127,127,127};
+    std::array<uint8_t,4> pendingAxes{127,127,127,127};
     std::array<uint8_t,12> pendingPressure{};
     std::array<bool,12> pendingPressureValid{};
     uint64_t totalPackets{};
@@ -64,10 +65,11 @@ public:
     void publishInput(const VirtualPadInput& sample) {
         // Preserve real host press edges until one actual pad report samples
         // them. UI frames and guest serial polls run at different rates.
-        if (sample.cancelPending) {
+        if (sample.cancelPending || !sample.connected) {
             pendingButtons=0;
             pendingPressureValid.fill(false);
-        } else if (sample.connected) {
+            pendingAxes.fill(127);
+        } else {
             const uint16_t pressed=uint16_t(input.buttons&~sample.buttons);
             pendingButtons|=pressed;
             for (unsigned i=0;i<pendingPressure.size();++i)
@@ -75,12 +77,25 @@ public:
                     pendingPressure[i]=sample.pressure[i];
                     pendingPressureValid[i]=true;
                 }
-        } else {
-            pendingButtons=0;
-            pendingPressureValid.fill(false);
+            if (pad.currentMode()!=0x41) {
+                for (unsigned x : {0u, 2u}) {
+                    const unsigned y=x+1;
+                    if (sample.keyboardAxes[x]!=127 || sample.keyboardAxes[y]!=127) {
+                        if (sample.keyboardAxes[x]!=input.keyboardAxes[x] ||
+                            sample.keyboardAxes[y]!=input.keyboardAxes[y]) {
+                            pendingAxes[x]=sample.keyboardAxes[x];
+                            pendingAxes[y]=sample.keyboardAxes[y];
+                        }
+                    } else if (sample.axes[x]!=127 || sample.axes[y]!=127) {
+                        // A newer live stick position supersedes an unseen keyboard tap.
+                        pendingAxes[x]=pendingAxes[y]=127;
+                    }
+                }
+            }
         }
         input=sample;
     }
+    bool hasInterruptEdge() const noexcept { return interruptEdge; }
     bool takeInterruptEdge() { const bool value=interruptEdge; interruptEdge=false; return value; }
     void fifoWrite(uint8_t value) {
         if (!virtualPad || !configured || packetIndex>=commands.size())
@@ -112,11 +127,22 @@ public:
             sample.buttons&=uint16_t(~pendingButtons);
             for (unsigned i=0;i<sample.pressure.size();++i)
                 if (pendingPressureValid[i]) sample.pressure[i]=pendingPressure[i];
+            if (tx.size()>=9 && tx[1]==0x42 && !pad.inConfig() && pad.currentMode()!=0x41) {
+                for (unsigned x : {0u, 2u}) {
+                    const unsigned y=x+1;
+                    if (sample.axes[x]==127 && sample.axes[y]==127) {
+                        sample.axes[x]=pendingAxes[x];
+                        sample.axes[y]=pendingAxes[y];
+                    }
+                }
+            }
         }
         const auto reply=pad.exchange(tx,sample);
+        if (!port && pad.currentMode()==0x41) pendingAxes.fill(127);
         if (!port && tx.size()>=5 && tx[1]==0x42 && reply[1]!=0xf3 && sample.connected) {
             // Observe returned serial bytes, not merely the published host axes.
             if(reply.size()>=9 && (reply[1]==0x73 || reply[1]==0x79)) {
+                pendingAxes.fill(127);
                 const std::array<uint8_t,4> axes{reply[5],reply[6],reply[7],reply[8]};
                 if(axes!=previousAxes) {
                     std::cerr<<"[sio2-pad-axis-report] axes="<<unsigned(axes[0])<<','<<unsigned(axes[1])<<','<<unsigned(axes[2])<<','<<unsigned(axes[3])

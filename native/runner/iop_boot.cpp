@@ -13,9 +13,10 @@
 
 namespace drakengard {
 namespace {
-const std::string& checkedIso(const std::string& path) {
-    if (!verifyEuropeIso(path.c_str())) throw std::runtime_error("IOP disc SHA-256 refused");
-    return path;
+VerifiedDisc checkedIso(const DiscInput& disc) {
+    auto verified = openEuropeDisc(disc);
+    if (!verified) throw std::runtime_error("IOP disc SHA-256 refused");
+    return verified;
 }
 std::vector<uint8_t> checked(const std::string& path, const std::string& hash, size_t limit) {
     if (!verifyFileSha256(path.c_str(), hash.c_str())) throw std::runtime_error("IOP bootstrap input SHA-256 refused");
@@ -78,15 +79,15 @@ void IopBoot::enableEntryDevices() {
             (status.type() != std::filesystem::file_type::not_found))
             throw StrictDeviceError("Reference absent-ROM1 profile requires both ROM1 companions to be absent");
     }
-    uint32_t runtimeLimit = IopExecutionBudget::RuntimeLimit;
+    uint64_t runtimeLimit = IopExecutionBudget::RuntimeLimit;
     if (const char* value = std::getenv("DRAKENGARD_IOP_RUNTIME_BUDGET")) {
         uint32_t millions{};
         const std::string_view text(value);
         const auto parsed = std::from_chars(text.data(), text.data() + text.size(), millions);
         if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
-            (millions != 256 && millions != 512 && millions != 1024 && millions != 2048))
+            !IopExecutionBudget::supportsRuntimeMillions(millions))
             throw StrictDeviceError("Invalid DRAKENGARD_IOP_RUNTIME_BUDGET preset");
-        runtimeLimit = millions * 1000000u;
+        runtimeLimit = uint64_t{millions} * 1000000u;
     }
     impl->session->configureRuntimeBudget(runtimeLimit);
     std::cerr << "[iop-runtime-budget] instructions=" << runtimeLimit << "; fixed, never renewed by device polls\n";

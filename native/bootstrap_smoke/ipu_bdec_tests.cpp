@@ -2,6 +2,7 @@
 #include "ee_ipu_dma.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <iostream>
 #include <source_location>
 #include <string>
@@ -162,8 +163,59 @@ void testSkipAndFieldDct() {
         check(bytes[(y*16+x)*2]==want);
     }
 }
+void testAlternateScanPixelsAndMatrixOrder() {
+    EeIpu ipu;
+    ipu.write(EeIpu::Command,0x50000000);
+    for (unsigned q=0;q<4;++q) {
+        Qw weights{};
+        for (unsigned i=0;i<16;++i) weights[i]=static_cast<uint8_t>(64+q*16+i);
+        check(ipu.push(weights));
+    }
+    check(ipu.takeInterrupt());
+    constexpr unsigned scanPositions[]{1,2,4,13,31,63};
+    constexpr int levels[]{1,-1,3,-3,16,-16};
+    constexpr unsigned alternatePositions[]{8,16,1,56,43,63};
+    constexpr unsigned normalPositions[]{1,8,9,11,28,63};
+    constexpr unsigned blockOffsets[]{0,8,128,136,256,320};
+    Stream s;
+    for (unsigned block=0;block<6;++block) {
+        s.dc(0,block>=4);
+        if (block==0) { s.put(2,2); s.put(0,1); }
+        else {
+            s.put(1,6); s.put(scanPositions[block]-1,6);
+            s.put(static_cast<unsigned>(levels[block])&4095u,12);
+        }
+        s.eob();
+    }
+    s.put(0xabcdef01,32);
+    // Reuse the same SETIQ weights while switching AS back off. AS changes
+    // coefficient placement, not the IPU's scan-sequence matrix slot.
+    for (const bool alternate:{true,false}) {
+        ipu.write(EeIpu::Command,0); check(ipu.takeInterrupt());
+        ipu.write(EeIpu::Control,alternate?0x01720000:0x01620000);
+        ipu.write(EeIpu::Command,0x2c040000);
+        check((ipu.read(EeIpu::Control)&0x80000000u) && ipu.outputCount()==0);
+        feed(ipu,s);
+        const auto bytes=drain(ipu);
+        check(bytes.size()==768 && ipu.takeInterrupt());
+        check(!(ipu.read(EeIpu::Control)&0x80000000u));
+        check(ipu.read(EeIpu::Top)==0xabcdef01);
+        for (unsigned block=0;block<6;++block) {
+            std::array<int16_t,64> expected{};
+            expected[0]=1024;
+            const int product=levels[block]*4*int(64+scanPositions[block]);
+            expected[alternate?alternatePositions[block]:normalPositions[block]]=
+                static_cast<int16_t>(block==0?product/16:std::floor(double(product)/16.0));
+            const auto pixels=drakengard::ipuInverseDct(expected);
+            for (unsigned y=0;y<8;++y) for (unsigned x=0;x<8;++x) {
+                const unsigned sample=blockOffsets[block]+y*(block<4?16:8)+x;
+                check(bytes[sample*2]==pixels[y*8+x] && bytes[sample*2+1]==0);
+            }
+        }
+    }
+}
 }
 int main() {
-    try { testLayoutAndPredictors(); testStarvationAndStartCode(); testScratchDma(); testAcPixelsAndPartialDma(); testSkipAndFieldDct(); std::cout<<"BDEC state/output regressions passed\n"; }
+    try { testLayoutAndPredictors(); testStarvationAndStartCode(); testScratchDma(); testAcPixelsAndPartialDma(); testSkipAndFieldDct(); testAlternateScanPixelsAndMatrixOrder(); std::cout<<"BDEC state/output regressions passed\n"; }
     catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
 }

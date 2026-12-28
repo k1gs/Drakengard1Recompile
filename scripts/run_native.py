@@ -7,6 +7,7 @@ import subprocess
 import sys
 from intake import ROOT, fingerprint
 from lift import ELF_SHA256
+from native_experiment_profile import IOP_RUNTIME_PRESETS
 
 ISO_SHA256 = "73d3a3e7261ecfb134efbcf84c1b47278817e927dc62b5982f9bf95802be4706"
 
@@ -31,6 +32,7 @@ def main(argv=None):
     parser.add_argument("--virtual-pad", action="store_true", help="Emulate DualShock2 port1 from keyboard/gamepad input; requires --iop-video-events")
     parser.add_argument("--pad-control", action="store_true", help="Use an explicit bounded host controller command file instead of window/keyboard input")
     parser.add_argument("--gs-metrics", action="store_true", help="Record bounded GS production/state diagnostics; adds observation overhead, not a game FPS counter")
+    parser.add_argument("--dma-trace", action="store_true", help="Log routine DMA and SIF transfers; adds observation overhead")
     card = parser.add_mutually_exclusive_group()
     card.add_argument("--read-only-memory-card", type=Path, help="Attach an existing raw 8 MiB PS2 card image in slot 1")
     card.add_argument("--memory-card", type=Path, help="Attach an existing raw 8 MiB PS2 card image in slot 1 and allow writes")
@@ -38,7 +40,7 @@ def main(argv=None):
                         help="Watch one aligned 8-byte EE RAM slot; requires --ee-firmware-entry")
     parser.add_argument("--ee-write-watch-arm-value", type=parse_int0, default=None,
                         help="Optional 32-bit arm value for --ee-write-watch")
-    parser.add_argument("--iop-runtime-millions", type=int, choices=(256, 512, 1024, 2048), default=256,
+    parser.add_argument("--iop-runtime-millions", type=int, choices=IOP_RUNTIME_PRESETS, default=256,
                         help="Finite post-reboot IOP budget in millions; larger presets require --ee-firmware-entry")
     parser.add_argument("--disc", type=Path, default=ROOT / "game/Drakengard (Europe) (En,Fr,De,Es,It).iso")
     args = parser.parse_args(argv)
@@ -113,6 +115,7 @@ def main(argv=None):
         environment.pop("DRAKENGARD_PAD_CONTROL", None)
         environment.pop("DRAKENGARD_GS_COLOR_OUTPUT", None)
         environment.pop("DRAKENGARD_GS_METRICS_OUTPUT", None)
+        environment.pop("DRAKENGARD_DMA_TRACE", None)
         environment.pop("DRAKENGARD_READ_ONLY_MEMORY_CARD", None)
         environment.pop("DRAKENGARD_MEMORY_CARD", None)
         result["read_only_memory_card"] = args.read_only_memory_card is not None
@@ -121,6 +124,9 @@ def main(argv=None):
             environment["DRAKENGARD_READ_ONLY_MEMORY_CARD"] = str(args.read_only_memory_card.resolve())
         if args.memory_card is not None:
             environment["DRAKENGARD_MEMORY_CARD"] = str(args.memory_card.resolve())
+        result["dma_trace"] = args.dma_trace
+        if args.dma_trace:
+            environment["DRAKENGARD_DMA_TRACE"] = "1"
         result["gs_metrics_experiment"] = args.gs_metrics
         if args.gs_metrics:
             environment["DRAKENGARD_GS_METRICS_OUTPUT"] = str(run / "gs-metrics.jsonl")

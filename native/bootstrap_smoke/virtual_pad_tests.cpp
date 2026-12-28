@@ -1,5 +1,6 @@
 #include "quiescent_sio2.h"
 #include "sio2_dma.h"
+#include "../runner/host_pad_input.h"
 #include <chrono>
 #include <map>
 
@@ -300,6 +301,11 @@ void checkVirtualPad() {
     released.connected=true; edges.publishInput(released);
     expect(readReport()==std::array<uint8_t,5>{0xff,0x41,0x5a,0xff,0xff});
 
+    auto keyboardTap=released;
+    keyboardTap.axes[3]=keyboardTap.keyboardAxes[3]=0;
+    edges.publishInput(keyboardTap); edges.publishInput(released);
+    expect(readReport()[1]==0x41); // Digital mode must not leave stale stick input.
+
     // Negotiate pressure mode (ID 0x79) through the FIFO, then release
     // a short tap before the next report. The report must retain the pressure
     // byte from the actual press snapshot, not fabricate 255.
@@ -315,21 +321,84 @@ void checkVirtualPad() {
     auto pressurePressed=released; pressurePressed.buttons=uint16_t(~(1u<<14));
     pressurePressed.pressure[6]=200;
     edges.publishInput(pressurePressed); edges.publishInput(released);
-    edgeStore(0x1f808200,0x541500);
     std::array<uint8_t,21> pressurePoll{}; pressurePoll[0]=1; pressurePoll[1]=0x42;
-    for (auto byte:pressurePoll) edges.fifoWrite(byte);
-    std::array<uint8_t,21> pressureReply{};
-    for (auto& byte:pressureReply) byte=edges.fifoRead();
-    expect(pressureReply[1]==0x79 && pressureReply[9+6]==200);
-    edgeStore(0x1f808200,0x541500);
-    for (auto byte:pressurePoll) edges.fifoWrite(byte);
-    for (auto& byte:pressureReply) byte=edges.fifoRead();
-    expect(pressureReply[9+6]==0);
+    const auto readAnalogReport=[&] {
+        edgeStore(0x1f808200,0x541500);
+        for (auto byte:pressurePoll) edges.fifoWrite(byte);
+        std::array<uint8_t,21> reply{};
+        for (auto& byte:reply) byte=edges.fifoRead();
+        return reply;
+    };
+    const auto pressureReply=readAnalogReport();
+    expect(pressureReply[1]==0x79 && pressureReply[9+6]==200 && pressureReply[8]==127);
+    const auto neutralReply=readAnalogReport();
+    expect(neutralReply[9+6]==0 && neutralReply[8]==127);
+
+    edges.publishInput(keyboardTap); edges.publishInput(released);
+    expect(readReport()[1]==0x79); // Truncated poll did not return the sticks.
+    expect(readAnalogReport()[8]==0);
+    expect(readAnalogReport()[8]==127);
+    auto sidewaysTap=released;
+    sidewaysTap.axes[2]=sidewaysTap.keyboardAxes[2]=255;
+    edges.publishInput(sidewaysTap); edges.publishInput(released);
+    edgeStore(0x1f808200,0x200800);
+    for (unsigned i=0;i<8;++i) edges.fifoWrite(pressurePoll[i]);
+    for (unsigned i=0;i<7;++i) edges.fifoRead();
+    expect(edges.fifoRead()==127); // No pending tap in a partial stick report.
+    expect(readAnalogReport()[7]==255);
+    expect(readAnalogReport()[7]==127);
+
+    // A held key already reported to the game must not produce a second tap on release.
+    edges.publishInput(keyboardTap);
+    expect(readAnalogReport()[8]==0);
+    edges.publishInput(keyboardTap); edges.publishInput(released);
+    expect(readAnalogReport()[8]==127);
+
+    // A later live position takes precedence over a pending keyboard tap on that stick.
+    auto gamepad=released; gamepad.axes[2]=200;
+    edges.publishInput(keyboardTap); edges.publishInput(released); edges.publishInput(gamepad);
+    const auto gamepadReply=readAnalogReport();
+    expect(gamepadReply[7]==200 && gamepadReply[8]==127);
+    edges.publishInput(released);
+    expect(readAnalogReport()[8]==127);
 
     // Focus cancellation clears the latch while retaining the connected pad.
     auto focusPressed= released; focusPressed.buttons=uint16_t(~(1u<<14)); focusPressed.pressure[6]=177;
-    edges.publishInput(focusPressed);
+    edges.publishInput(focusPressed); edges.publishInput(keyboardTap);
     auto focusLost=released; focusLost.cancelPending=true; edges.publishInput(focusLost);
     expect(readReport()==std::array<uint8_t,5>{0xff,0x79,0x5a,0xff,0xff});
+    expect(readAnalogReport()[8]==127);
+
+    // DirectInput / Raylib gamepad axis mapping checks:
+    // 1. Standard mapped controller (LX, LY, RX, RY, LT=-1, RT=-1)
+    {
+        RaylibGamepadSlotState slot{};
+        auto m = mapRaylibGamepadAxes(slot, 6, {0.0f, -0.8f, 0.5f, 0.0f, -1.0f, -1.0f});
+        expect(!slot.dsDirectInputLayout);
+        expect(m.axes[2] == 0.0f && m.axes[3] < -0.7f && m.axes[0] > 0.4f && m.axes[1] == 0.0f);
+        expect(!m.l2 && !m.r2);
+        m = mapRaylibGamepadAxes(slot, 6, {0.0f, 0.0f, 0.0f, 0.0f, 0.2f, -0.2f});
+        expect(m.l2 && m.r2);
+    }
+    // 2. Unmapped Sony DS4/DualSense DirectInput (raw 3=L2=-1, 4=R2=-1, 5=RY=0)
+    {
+        RaylibGamepadSlotState slot{};
+        auto m = mapRaylibGamepadAxes(slot, 6, {0.0f, -1.0f, 0.0f, -1.0f, -1.0f, 0.0f});
+        expect(slot.dsDirectInputLayout);
+        // LY started at -1.0 before ever centering -> guarded on first sample, RY=0 (not L2!), L2/R2 released
+        expect(m.axes[1] == 0.0f && !m.l2 && !m.r2);
+        // Once LY centers, subsequent deflection works and L2/R2 + RY(axis 5) remain properly mapped
+        m = mapRaylibGamepadAxes(slot, 6, {0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.75f});
+        expect(slot.dsDirectInputLayout && m.l2 && !m.r2 && m.axes[1] > 0.7f);
+        m = mapRaylibGamepadAxes(slot, 6, {0.0f, -0.9f, 0.0f, -1.0f, 0.5f, -0.6f});
+        expect(m.axes[3] < -0.85f && !m.l2 && m.r2 && m.axes[1] < -0.55f);
+    }
+    // 3. Phantom HID device stuck at -1.0 on all stick axes must never hijack sticks
+    {
+        RaylibGamepadSlotState slot{};
+        auto m = mapRaylibGamepadAxes(slot, 4, {-1.0f, -1.0f, -1.0f, -1.0f});
+        expect(m.axes[0] == 0.0f && m.axes[1] == 0.0f && m.axes[2] == 0.0f && m.axes[3] == 0.0f);
+    }
+
     checkReadOnlyCard();
 }

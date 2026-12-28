@@ -46,6 +46,7 @@ public:
         return (address>=0x1000b000u && address<0x1000b060u) ||
                (address>=0x1000b400u && address<0x1000b460u);
     }
+    bool active() const { return ((channels[0].control | channels[1].control) & 0x100u) != 0; }
     uint32_t read(uint32_t address) const {
         const auto& channel=channels[index(address)];
         switch(offset(address)) {

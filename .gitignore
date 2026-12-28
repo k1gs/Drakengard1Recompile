@@ -48,3 +48,6 @@ SLPS_*
 
 # Keep progress/handoff documentation local, outside the public tree.
 /docs/
+
+# Keep Markdown notes local
+*.md

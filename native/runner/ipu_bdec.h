@@ -76,6 +76,28 @@ inline unsigned ipuZigzag(unsigned index) {
     return 0;
 }
 
+inline unsigned ipuAlternateScan(unsigned index) {
+    // H.262 (02/2000), 7.3, figure 7-3: scan ordinal at each row-major
+    // frequency coordinate. Invert it at compile time for VLC run positions.
+    static constexpr auto positions=[] {
+        constexpr std::array<uint8_t,64> ordinals{
+             0, 4, 6,20,22,36,38,52,
+             1, 5, 7,21,23,37,39,53,
+             2, 8,19,24,34,40,50,54,
+             3, 9,18,25,35,41,51,55,
+            10,17,26,30,42,46,56,60,
+            11,16,27,31,43,47,57,61,
+            12,15,28,32,44,48,58,62,
+            13,14,29,33,45,49,59,63
+        };
+        std::array<uint8_t,64> result{};
+        for (unsigned coordinate=0;coordinate<64;++coordinate)
+            result[ordinals[coordinate]]=static_cast<uint8_t>(coordinate);
+        return result;
+    }();
+    return positions[index];
+}
+
 inline unsigned ipuQuantizerScale(unsigned code,bool nonlinear) {
     if (!nonlinear) return code*2;
     if (code<9) return code;

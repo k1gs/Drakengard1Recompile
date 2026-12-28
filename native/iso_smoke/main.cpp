@@ -10,6 +10,9 @@
 #include <stdexcept>
 #include <vector>
 void checkCdvdDma(drakengard::IsoMedia&, std::span<const uint8_t>);
+#ifdef _WIN32
+void checkVerifiedDisc(std::span<const uint8_t> fixture);
+#endif
 
 namespace {
 using Bytes = std::vector<uint8_t>;
@@ -167,6 +170,9 @@ Bytes words(std::initializer_list<uint32_t> values) {
 int main() {
     try {
         const auto image = fixture(); write("iso-fixture.iso", image);
+#ifdef _WIN32
+        checkVerifiedDisc(image);
+#endif
         drakengard::IsoMedia media("iso-fixture.iso");
         checkCdvdDma(media, image);
         {

@@ -19,6 +19,17 @@ public:
     void pumpSio2(ps2x::iop::detail::IopMemory& memory) { if (sio2Engine) sio2Engine->pump(memory); }
     void enableSpuWriter(SpuDmaWrite& writer) { spuWriter=&writer; }
     void pumpSpu(ps2x::iop::detail::IopMemory& memory) { if (spuWriter) spuWriter->pump(memory); }
+    bool anyAdmaActive() const noexcept {
+        return spuWriter && spuWriter->anyAdmaActive();
+    }
+    bool anyQuietSkipBlocker(const ps2x::iop::detail::IopMemory& memory) const noexcept {
+        if (sio2Engine && (sio2Engine->anyActive() ||
+            (memory.read32(0x1f801548) & 0x01000000u) || (memory.read32(0x1f801558) & 0x01000000u)))
+            return true;
+        if (spuWriter && (spuWriter->anyPlainActive() || spuWriter->anyUnstartedStartBit(memory)))
+            return true;
+        return false;
+    }
     template<class Memory> std::array<int32_t,2> readSpuInput(Memory& memory,unsigned core,uint64_t sample) {
         return spuWriter?spuWriter->readInput(memory,core,sample):std::array<int32_t,2>{};
     }

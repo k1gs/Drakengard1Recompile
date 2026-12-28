@@ -84,6 +84,59 @@ int main() {
             expected |= std::min(255u, (uint8_t(texel >> shift) * shade) / 128u) << shift;
         if (Triangle::modulate(texel, uint8_t(shade)) != expected) return 5;
     }
+
+    // Wide-scissor slanted & partially off-screen triangles (empty rows and clipped X spans).
+    state.context.tex0.tcc = 1;
+    batch.vertices[0] = {420.125f, -40.5f};
+    batch.vertices[1] = {780.75f, 180.25f};
+    batch.vertices[2] = {150.5f, 92.875f};
+    for (size_t i = 0; i < 3; ++i) {
+        batch.vertices[i].u = static_cast<uint16_t>(100 + i * 320);
+        batch.vertices[i].v = static_cast<uint16_t>(200 + i * 180);
+        batch.vertices[i].r = batch.vertices[i].g = batch.vertices[i].b = batch.vertices[i].a =
+            static_cast<uint8_t>(80 + i * 24);
+    }
+    if (!Triangle::supports(batch) || !checkRows(batch, 639, false)) return 6;
+    batch.vertices[0] = {-100.0f, 30.0f};
+    batch.vertices[1] = {60.5f, 40.25f};
+    batch.vertices[2] = {12.25f, 120.75f};
+    if (!Triangle::supports(batch) || !checkRows(batch, 639, false)) return 7;
+
+    // Exact 12.4 fixed-point float-cancellation reproducer and Y-flipped variant.
+    auto checkRange = [](const GSPrimitiveBatch& b, int minX, int maxX, int minY, int endY) {
+        const auto& va = b.vertices[0];
+        const auto& vb = b.vertices[1];
+        const auto& vc = b.vertices[2];
+        const float denom = (vb.y - vc.y) * (va.x - vc.x) + (vc.x - vb.x) * (va.y - vc.y);
+        const float sign = denom < 0 ? -1.f : 1.f;
+        const float inverse = 1.f / std::abs(denom);
+        constexpr float epsilon = 0.0001f;
+        std::vector<Fragment> expected, actual;
+        for (int y = minY; y < endY; ++y) {
+            for (int x = minX; x <= maxX; ++x) {
+                const float px = x + .5f, py = y + .5f;
+                const float wa = (((vb.y - vc.y) * (px - vc.x) + (vc.x - vb.x) * (py - vc.y)) * sign) * inverse;
+                const float wb = (((vc.y - va.y) * (px - vc.x) + (va.x - vc.x) * (py - vc.y)) * sign) * inverse;
+                const float wc = 1.f - wa - wb;
+                if (wa < -epsilon || wb < -epsilon || wc < -epsilon) continue;
+                expected.push_back({x, y, uint16_t(va.u * wa + vb.u * wb + vc.u * wc),
+                                          uint16_t(va.v * wa + vb.v * wb + vc.v * wc),
+                                          uint8_t(std::clamp(int(va.r * wa + vb.r * wb + vc.r * wc), 0, 255))});
+            }
+        }
+        const Triangle tri(b, va.x, va.y, vb.x, vb.y, vc.x, vc.y, sign, inverse);
+        const int last = tri.drawRows(minX, maxX, minY, endY, epsilon,
+            [&](int x, int y, uint16_t u, uint16_t v, uint8_t shade) { actual.push_back({x, y, u, v, shade}); });
+        return !expected.empty() && last == expected.back().y && expected == actual;
+    };
+    batch.vertices[0] = {0.9375f, 1.0f};
+    batch.vertices[1] = {0.9375f, 0.9375f};
+    batch.vertices[2] = {800.9375f, 800.9375f};
+    if (!Triangle::supports(batch) || !checkRange(batch, 0, 801, 0, 802)) return 8;
+    batch.vertices[0] = {0.9375f, 800.0f};
+    batch.vertices[1] = {0.9375f, 800.0625f};
+    batch.vertices[2] = {800.9375f, 0.0625f};
+    if (!Triangle::supports(batch) || !checkRange(batch, 0, 801, 0, 802)) return 9;
     std::cout << "Gouraud UV coverage, sample order, truncation and modulation passed\n";
 }
 #else

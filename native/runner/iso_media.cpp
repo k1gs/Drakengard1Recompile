@@ -64,6 +64,16 @@ IsoMedia::IsoMedia(const std::filesystem::path& path) : m_file(path, std::ios::b
     const auto end = m_file.tellg();
     if (end < 0) throw std::runtime_error("Cannot measure ISO media");
     m_size = static_cast<uint64_t>(end);
+    mount();
+}
+
+IsoMedia::IsoMedia(VerifiedDisc source) : m_verified(std::move(source)) {
+    if (!m_verified) throw std::runtime_error("Verified ISO media required");
+    m_size = m_verified->size();
+    mount();
+}
+
+void IsoMedia::mount() {
     if (m_size % SectorSize || m_size < 18 * SectorSize)
         throw std::runtime_error("Invalid 2048-byte-sector ISO image size");
     std::array<uint8_t, SectorSize> descriptor{};
@@ -90,6 +100,10 @@ IsoMedia::IsoMedia(const std::filesystem::path& path) : m_file(path, std::ios::b
 }
 
 void IsoMedia::readBytes(uint64_t offset, std::span<uint8_t> data) {
+    if (m_verified) {
+        m_verified->readAt(offset, data);
+        return;
+    }
     if (offset > m_size || data.size() > m_size - offset)
         throw std::runtime_error("ISO extent exceeds file");
     m_file.clear();

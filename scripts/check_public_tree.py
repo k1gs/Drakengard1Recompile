@@ -9,15 +9,15 @@ ROOT_FILES = {"README.md", "LICENSE",
 # Explicitly requested and visually reviewed progress images.
 REVIEWED_IMAGES = {
     "assets/screenshots/chapter-i-approach.png":
-        "f6069394cc0dea021c5124a5682acbcef5e432ccdb4bb5424c87214f45cdd62b",
+        "93bbcf811af8bb45f07be3c3ea88e17810c8e283097db79573790c62f9ed65dc",
     "assets/screenshots/chapter-i-opening.png":
-        "e6d224a82d5aa8612a3829a6b8f08f174ee46a02962340673fc53ff05c32118f",
+        "ac6b10d7124cb192169abd22dabbd3d6a63e115de71347bf9d207a9a1ea9f2c4",
     "assets/screenshots/chapter-i-battlefield.png":
-        "4a392bc21f9444061b1ce88dde1978b9cc5cb4c5d23d4b29789e44ce6de1e4fe",
+        "16c309d389ab4bebe4e98d46404837f6a0c039c5805515ba8126479ceb04ce3c",
     "assets/screenshots/chapter-i-melee.png":
-        "c6d3fca50b4a252dc90402a97dce606781613e4c4125b8e0e44360cb818c9083",
+        "f224af2dd132bd439373110ed857869e97edf40d589a0d4b1975b19e63d16bd1",
     "assets/screenshots/radar-and-message.png":
-        "241db09b52f90e889b8fc9cd60066190120c8e4038d82a2e36e7f3bb2f4c78e3",
+        "bdd8a2d60faf8cf75e671e85fc91f608f97644574660faaa16bbb0d2c340d45f",
 }
 EXTENSIONS = {"scripts": {".py", ".java"}, "tests": {".py"},
               "native": {".cpp", ".h", ".cmake", ".txt"},

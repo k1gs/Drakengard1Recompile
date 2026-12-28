@@ -33,11 +33,12 @@ class SpuIdleVoices {
     struct Core {
         std::array<Voice,24> voices{};
         std::array<uint32_t,6> masks{0,0,0xffffff,0xffffff,0xffffff,0xffffff};
-        uint32_t keyOn{}, keyOff{}, endx{0xffffff};
+        uint32_t keyOn{}, keyOff{}, endx{0xffffff}, startedMask{};
         uint16_t mmix{};
         std::array<int32_t,2> input{};
     };
     std::array<Core,2> cores{};
+    static constexpr uint32_t CyclesPerSample = 768;
     uint64_t cycle{}, samples{}, released{};
     uint32_t fraction{}, stores{};
     bool enabled{};
@@ -143,13 +144,25 @@ public:
     int32_t pcm(unsigned core,unsigned voice) const { return cores.at(core).voices.at(voice).interpolated; }
     uint64_t nonzeroSampleCount() const { return nonzeroSamples; }
     const std::array<int32_t,2>& inputPcm(unsigned core) const { return cores.at(core).input; }
+    // The IOP timer advances monotonically. Keep the elapsed fraction in the
+    // clock until there is a sample to consume, rather than updating it per instruction.
+    bool needsSampleAdvance(uint64_t modeledCycle) const {
+        return enabled && (modeledCycle < cycle || modeledCycle - cycle >= CyclesPerSample - fraction);
+    }
+    uint32_t cyclesUntilNextSample(uint64_t modeledCycle) const noexcept {
+        if (!enabled) return UINT32_MAX;
+        if (modeledCycle < cycle) return 0u;
+        const uint64_t elapsed = (modeledCycle - cycle) + fraction;
+        if (elapsed >= CyclesPerSample) return 0u;
+        return static_cast<uint32_t>(CyclesPerSample - elapsed);
+    }
     template<class Input=std::nullptr_t>
     void advanceTo(uint64_t modeledCycle,SpuReverbSetup* effects=nullptr,Input input={}) {
         if (!enabled) return;
         if (modeledCycle<cycle) throw std::runtime_error("SPU sample clock moved backwards");
         const uint64_t elapsed=modeledCycle-cycle+fraction;
-        cycle=modeledCycle; fraction=uint32_t(elapsed%768);
-        const uint64_t ticks=elapsed/768;
+        cycle=modeledCycle; fraction=uint32_t(elapsed%CyclesPerSample);
+        const uint64_t ticks=elapsed/CyclesPerSample;
         if (!ticks) return;
         const uint64_t firstSample=samples;
         samples+=ticks;
@@ -165,7 +178,16 @@ public:
             std::array<int32_t,2> wet{}, dry{};
             released+=std::popcount(core.keyOff&0xffffffu);
             core.endx&=~core.keyOn;
-            for (unsigned n=0;n<24;++n) {
+            uint32_t activeMask = (core.startedMask | core.keyOn | core.keyOff) & 0xffffffu;
+            if (outputRam) {
+                if (!(activeMask & (1u << 1)))
+                    outputRam->writeWord(((&core==&cores[0])?0x400u:0xc00u)+outPos,0u);
+                if (!(activeMask & (1u << 3)))
+                    outputRam->writeWord(((&core==&cores[0])?0x600u:0xe00u)+outPos,0u);
+            }
+            while (activeMask) {
+                const unsigned n = unsigned(std::countr_zero(activeMask));
+                activeMask &= activeMask - 1u;
                 auto& voice=core.voices[n]; const auto bit=1u<<n;
                 if (core.keyOff&bit) voice.envelope.release();
                 if (core.keyOn&bit) {
@@ -174,6 +196,7 @@ public:
                     voice.envelope.attack(); voice.loopMode=false;
                     voice.addresses[2]=voice.addresses[0]|1;
                     voice.pitchFraction=voice.decoded=voice.consumed=0; voice.started=true;
+                    core.startedMask|=bit;
                     voice.decoder.reset(); voice.fifo.fill(0); voice.blockLoaded=false;
                     voice.output=voice.interpolated=0;
                 }
@@ -183,7 +206,12 @@ public:
                 };
                 if (!voice.started) { captureVoice(0);continue; }
                 uint8_t flags{};
-                if ((core.masks[1]&bit) || !validBlock(voice.addresses[2],&flags)) {
+                // A released voice still clocks NAX and loop bits. Its former
+                // sample RAM may already hold unrelated data. Only a running
+                // decoder consumes the ADPCM predictor and sample payload.
+                if (!voice.envelope.phase && ram) {
+                    flags = uint8_t((ram->peek(voice.addresses[2] & 0xffff8u) >> 8) & 7u);
+                } else if ((core.masks[1]&bit) || !validBlock(voice.addresses[2],&flags)) {
                     std::cerr << "[spu-unsupported-stream] core=" << (&core-cores.data()) << " voice=" << n
                               << " phase=" << voice.envelope.phase << " env=" << voice.envelope.value
                               << " pitch=0x" << std::hex << voice.parameters[2]

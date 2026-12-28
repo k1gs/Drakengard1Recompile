@@ -21,11 +21,11 @@ target_link_libraries(iop_image_probe PRIVATE ps2_iop)
 
 include("${CMAKE_CURRENT_LIST_DIR}/primitives.cmake")
 drakengard_add_iop_primitives(iop_bootstrap_primitives)
+target_sources(iop_bootstrap_primitives PRIVATE "${REPO_ROOT}/native/runner/verify_input.cpp")
 
 add_executable(iop_sysmem_probe sysmem.cpp)
 target_link_libraries(iop_sysmem_probe PRIVATE iop_bootstrap_primitives)
 add_executable(iop_bootstrap_probe bootstrap.cpp)
-target_sources(iop_bootstrap_probe PRIVATE "${REPO_ROOT}/native/runner/verify_input.cpp")
 target_link_libraries(iop_bootstrap_probe PRIVATE iop_bootstrap_primitives)
 if(WIN32)
     target_link_libraries(iop_bootstrap_probe PRIVATE bcrypt)

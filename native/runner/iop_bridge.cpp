@@ -1,4 +1,5 @@
 #include "iop_bridge.h"
+#include "dma_trace.h"
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
@@ -72,6 +73,7 @@ class CooperativeIopBridge {
         catch (const std::exception& error) { throw StrictDeviceError(error.what()); }
     }
     void pumpIpu() {
+        if (!ipuDma.active()) return;
         const bool enabled=dmaControl && (dmaControl()&1u) && !(firmwareDma.read(0x1000f520u)&0x10000u);
         ipuDma.pump(ipu,eeRam,eeScratchpad,enabled);
     }
@@ -288,7 +290,8 @@ public:
                 firmwareDma.pumpSif1(eeRam, [&](std::span<const uint8_t> quantum) { boot->feedSif1(quantum); });
         }
         catch (const std::exception& error) { throw StrictDeviceError(error.what()); }
-        std::cerr << "[firmware-ee-dma] address=0x" << std::hex << address << " value=0x" << value << std::dec << '\n';
+        if (dmaTraceEnabled())
+            std::cerr << "[firmware-ee-dma] address=0x" << std::hex << address << " value=0x" << value << std::dec << '\n';
         return true;
     }
     std::optional<uint32_t> cooperativeSifRead(uint32_t address) {

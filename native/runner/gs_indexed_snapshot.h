@@ -34,6 +34,9 @@ std::optional<std::vector<uint8_t>> capture(std::size_t pixels, Bits bits, ReadI
     std::array<uint16_t, 256> canonical{};
     std::array<uint32_t, 256> palette;
     unsigned used = 0;
+    // Open-addressed hash table for O(1) color dedup on 8-bit palettes while
+    // preserving exact canonical first-use order.
+    std::array<uint16_t, 512> colorSlot{}; // 0 = empty, slot + 1 otherwise
     std::vector<uint8_t> result(size);
     auto* indices = result.data() + entries * 4;
     for (std::size_t i = 0; i < pixels; ++i) {
@@ -41,11 +44,31 @@ std::optional<std::vector<uint8_t>> capture(std::size_t pixels, Bits bits, ReadI
         if (index >= entries) return {};
         if (!canonical[index]) {
             const uint32_t color = lookup(uint8_t(index));
-            unsigned slot = 0;
-            while (slot < used && palette[slot] != color) ++slot;
-            if (slot == used) {
-                palette[used++] = color;
-                std::memcpy(result.data() + slot * 4, &color, sizeof(color));
+            unsigned slot = used;
+            if (bits == Bits::Eight) {
+                uint32_t h = (color * 2654435761u) >> 23u;
+                while (true) {
+                    const uint16_t entry = colorSlot[h];
+                    if (!entry) {
+                        slot = used++;
+                        palette[slot] = color;
+                        std::memcpy(result.data() + slot * 4, &color, sizeof(color));
+                        colorSlot[h] = uint16_t(slot + 1);
+                        break;
+                    }
+                    if (palette[entry - 1] == color) {
+                        slot = entry - 1;
+                        break;
+                    }
+                    h = (h + 1u) & 511u;
+                }
+            } else {
+                slot = 0;
+                while (slot < used && palette[slot] != color) ++slot;
+                if (slot == used) {
+                    palette[used++] = color;
+                    std::memcpy(result.data() + slot * 4, &color, sizeof(color));
+                }
             }
             canonical[index] = uint16_t(slot + 1);
         }

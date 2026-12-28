@@ -92,15 +92,14 @@ inline void recordEeWatchedWrite(uint8_t* rdram,uint32_t address,uint32_t width,
                 newBytes+(overlapBegin-address),overlapEnd-overlapBegin);
     if (history.count++<history.writes.size()) printEeWatchedWrite("[ee-write-watch]",write);
 }
-// Keep the disabled/non-overlap path small enough to inline at each RAM store.
 #if defined(_MSC_VER)
-__forceinline
+__declspec(noinline)
 #else
-__attribute__((always_inline)) inline
+__attribute__((noinline))
 #endif
-void traceEeWatchedWrite(uint8_t* rdram,uint32_t address,uint32_t width,
-                                uint64_t low,uint64_t high,const char* op,
-                                const R5900Context* context) {
+inline void traceEeWatchedWriteSlow(uint8_t* rdram,uint32_t address,uint32_t width,
+                                    uint64_t low,uint64_t high,const char* op,
+                                    const R5900Context* context) {
     const uint32_t watched=eeWriteWatchSlot;
     address &= 32u*1024u*1024u-1u; // Same physical RAM aliasing as FAST_WRITE.
     auto& gifProbe=eeGifWriteProbe();
@@ -109,5 +108,17 @@ void traceEeWatchedWrite(uint8_t* rdram,uint32_t address,uint32_t width,
             context?getRegU32(context,31):0,context?getRegU32(context,29):0);
     if (watched==0xffffffffu || uint64_t(address)+width<=watched || uint64_t(watched)+8u<=address) return;
     recordEeWatchedWrite(rdram,address,width,low,high,op,context,watched);
+}
+// Keep the disabled path minimal (2 instructions) so it never bloats I-cache at every RAM store.
+#if defined(_MSC_VER)
+__forceinline
+#else
+__attribute__((always_inline)) inline
+#endif
+void traceEeWatchedWrite(uint8_t* rdram,uint32_t address,uint32_t width,
+                                uint64_t low,uint64_t high,const char* op,
+                                const R5900Context* context) {
+    if (!eeGifWriteProbeState.active() && eeWriteWatchSlot==0xffffffffu) return;
+    traceEeWatchedWriteSlow(rdram,address,width,low,high,op,context);
 }
 }

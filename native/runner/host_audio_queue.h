@@ -9,7 +9,7 @@ namespace drakengard {
 // One EE producer, one host audio consumer. No blocking, allocation, guest RAM,
 // clock adjustment or sample repetition. Dropped host presentation frames do
 // not change SPU execution; counters distinguish them from consumed PCM.
-template<size_t Capacity=16384>
+template<size_t Capacity=65536>
 class HostAudioQueue {
     static_assert(Capacity>=2 && !(Capacity&(Capacity-1)));
     static_assert(std::atomic<uint64_t>::is_always_lock_free);
@@ -20,6 +20,7 @@ class HostAudioQueue {
     std::atomic<bool> accepting{true};
     std::atomic<uint64_t> produced{},consumed{},nonzeroProduced{},nonzeroConsumed{},overflow{},underrun{},closedWrites{};
 public:
+    static constexpr size_t CapacityFrames=Capacity;
     static constexpr unsigned SampleRate=48000;
     struct Stats {
         uint64_t produced,consumed,nonzeroProduced,nonzeroConsumed,overflow,underrun,closedWrites,pending;

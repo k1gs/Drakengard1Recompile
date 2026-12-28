@@ -78,6 +78,7 @@ struct GsReplayFrame {
     Status status = Status::Complete;
     std::optional<GsCaptureBudgetFailure> budgetFailure;
     uint64_t startTick{}, endTick{};
+    bool cpuDrawsSkipped = false;
     std::chrono::nanoseconds captureTime{}, cpuDrawTime{};
     GsDrawOverlap drawOverlap;
     std::vector<uint8_t> initialVram;
@@ -266,8 +267,17 @@ inline GsReplayPlan planGsReplay(const GsReplayFrame& frame, int scale = 2) {
         const auto index = std::size_t(found - plan.surfaces.begin());
         if (found == plan.surfaces.end()) plan.surfaces.push_back({ctx.frame, 1, {}});
         auto& surface = plan.surfaces[index];
-        if (surface.frame.fbw != ctx.frame.fbw)
-            throw std::invalid_argument("GS replay changes stride of a live color surface");
+        if (surface.frame.fbw != ctx.frame.fbw) {
+            if (index != 0 && surface.frame.fbw < 8 && ctx.frame.fbw < 8) {
+                surface.sampledFromCpu = true;
+                surface.frame.fbw = std::max(surface.frame.fbw, ctx.frame.fbw);
+            } else {
+                throw std::invalid_argument(
+                    "GS replay changes stride of a live color surface (fbp=" + std::to_string(ctx.frame.fbp) +
+                    ", oldFbw=" + std::to_string(surface.frame.fbw) +
+                    ", newFbw=" + std::to_string(ctx.frame.fbw) + ")");
+            }
+        }
         float maxX = 0, maxY = 0, minX = 4096, minY = 4096;
         for (const auto& vertex : std::span(draw.batch.vertices).first(draw.batch.vertexCount)) {
             if (!(vertex.x >= 0 && vertex.x < 4096 && vertex.y >= 0 && vertex.y < 4096))
@@ -347,17 +357,29 @@ inline GsReplayPlan planGsReplay(const GsReplayFrame& frame, int scale = 2) {
         }
     }
     for (std::size_t i = 0; i < plan.surfaces.size(); ++i) {
-        const auto& a = plan.surfaces[i];
+        auto& a = plan.surfaces[i];
         for (std::size_t j = 0; j < plan.surfaces.size(); ++j) {
-            const auto& b = plan.surfaces[j];
+            auto& b = plan.surfaces[j];
             // Neither auxiliary target exists in GL. The CPU has executed every
             // write in GS order, and its decoded texture snapshots retain the
             // exact values at each later draw that samples these pages.
             if (i != j && a.sampledFromCpu && b.sampledFromCpu) continue;
             if ((i < j && overlaps(a.frame.fbp, a.colorEnd(), b.frame.fbp, b.colorEnd())) ||
                 (b.depth && overlaps(a.frame.fbp, a.colorEnd(), b.depth->zbp, b.depthEnd())) ||
-                (i < j && a.depth && b.depth && overlaps(a.depth->zbp, a.depthEnd(), b.depth->zbp, b.depthEnd())))
-                throw std::invalid_argument("GS replay surfaces overlap in VRAM");
+                (i < j && a.depth && b.depth && overlaps(a.depth->zbp, a.depthEnd(), b.depth->zbp, b.depthEnd()))) {
+                if (i != 0 && j != 0 && a.frame.fbw < 8 && b.frame.fbw < 8) {
+                    a.sampledFromCpu = true;
+                    b.sampledFromCpu = true;
+                    continue;
+                }
+                throw std::invalid_argument(
+                    "GS replay surfaces overlap in VRAM (a=" + std::to_string(i) +
+                    " fbp=" + std::to_string(a.frame.fbp) + ".." + std::to_string(a.colorEnd()) +
+                    " fbw=" + std::to_string(a.frame.fbw) + " cpu=" + std::to_string(a.sampledFromCpu) +
+                    " vs b=" + std::to_string(j) +
+                    " fbp=" + std::to_string(b.frame.fbp) + ".." + std::to_string(b.colorEnd()) +
+                    " fbw=" + std::to_string(b.frame.fbw) + " cpu=" + std::to_string(b.sampledFromCpu) + ")");
+            }
         }
     }
     std::size_t previousUploadDraw = 0;
@@ -417,7 +439,7 @@ inline GsReplayPlan planGsReplay(const GsReplayFrame& frame, int scale = 2) {
         const auto& state = snapshot.batch.state;
         const auto& tex = state.context.tex0;
         if (state.prim.tme && snapshot.status == GsTextureSnapshot::Status::Decoded && gsReplayDepthTest(state.context)) {
-            const bool direct = tex.psm == GS_PSM_CT32;
+            const bool direct = tex.psm == GS_PSM_CT32 || tex.psm == GS_PSM_CT24;
             const unsigned pageWidth = direct ? 64 : 128;
             const unsigned pageHeight = direct ? 32 : tex.psm == GS_PSM_T8 ? 64 : 128;
             const auto& target = plan.surfaces[pass.target];
@@ -498,18 +520,42 @@ inline GsReplayPlan planGsReplay(const GsReplayFrame& frame, int scale = 2) {
                 const bool flat = z >= 0 && z <= 65535 && z == std::floor(z) &&
                     (state.prim.type == GS_PRIM_SPRITE || std::all_of(vertices.begin(), vertices.end(),
                         [z](const auto& vertex) { return vertex.z == z; }));
+                const uint32_t zbpBlocks = surface.depth->zbp * GSMem::BLOCKS_PER_PAGE;
+                const bool fastZ16 = surface.depth->psm == GS_PSM_Z16 || surface.depth->psm == GS_PSM_Z16S;
+                const bool shiftS = surface.depth->psm == GS_PSM_Z16S;
+                const bool zAlwaysOrLess = ((test >> 17) & 3u) < 2;
+                const uint32_t zVal = static_cast<uint32_t>(z);
                 for (int y = pass.top / 64; y <= (pass.bottom - 1) / 64; ++y) {
                     for (int x = pass.left / 64; x <= (pass.right - 1) / 64; ++x) {
                         auto& writer = depthWriter.at(surface.depth->zbp + unsigned(y) * surface.frame.fbw + unsigned(x));
                         // A constant write cannot change an untouched page already holding that value.
                         bool unchanged = flat && writer < 0;
-                        for (int py = std::max(pass.top, y * 64); unchanged && py < std::min(pass.bottom, (y + 1) * 64); ++py) {
-                            for (int px = std::max(pass.left, x * 64); px < std::min(pass.right, (x + 1) * 64); ++px) {
-                                const auto initial = GSMem::ReadTexture(initialDepthCache, initialVram.data(), surface.depth->psm,
-                                    surface.depth->zbp * GSMem::BLOCKS_PER_PAGE, surface.frame.fbw, px, py);
-                                if (initial != z && (((test >> 17) & 3u) < 2 || initial < z)) {
-                                    unchanged = false;
-                                    break;
+                        const int y0 = std::max(pass.top, y * 64);
+                        const int y1 = std::min(pass.bottom, (y + 1) * 64);
+                        const int x0 = std::max(pass.left, x * 64);
+                        const int x1 = std::min(pass.right, (x + 1) * 64);
+                        if (unchanged && fastZ16) {
+                            const uint8_t* vramPtr = initialVram.data();
+                            const uint32_t fbw = surface.frame.fbw;
+                            for (int py = y0; unchanged && py < y1; ++py) {
+                                for (int px = x0; px < x1; ++px) {
+                                    uint16_t raw = 0;
+                                    std::memcpy(&raw, vramPtr + fastAddressByteZ16(shiftS, zbpBlocks, fbw, unsigned(px), unsigned(py)), 2);
+                                    if (raw != zVal && (zAlwaysOrLess || raw < zVal)) {
+                                        unchanged = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int py = y0; unchanged && py < y1; ++py) {
+                                for (int px = x0; px < x1; ++px) {
+                                    const auto initial = GSMem::ReadTexture(initialDepthCache, initialVram.data(), surface.depth->psm,
+                                        zbpBlocks, surface.frame.fbw, px, py);
+                                    if (initial != z && (zAlwaysOrLess || initial < z)) {
+                                        unchanged = false;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -531,6 +577,63 @@ inline GsReplaySeed makeGsReplaySeed(std::span<const uint8_t> vram, const GsRepl
     const auto bytes = std::size_t(seed.width) * seed.height * 4;
     seed.color.resize(bytes);
     if (depth) seed.depth.resize(bytes);
+    // Fast 8x8 block walk for CT32 color seed (1 address calc per 64 pixels).
+    if (source.psm == GS_PSM_CT32 && (seed.width & 7u) == 0u && (seed.height & 7u) == 0u) {
+        constexpr uint32_t kRowByteOffsets[8] = {0u, 8u, 64u, 72u, 128u, 136u, 192u, 200u};
+        const size_t dstRowBytes = size_t(seed.width) * 4u;
+        const uint32_t basePage = source.fbp;
+        const uint32_t fbw = source.fbw;
+        const uint32_t vramMask = static_cast<uint32_t>(GSMem::MEMORY_SIZE - 4u);
+        const uint8_t* vramPtr = vram.data();
+        uint8_t* dstBase = seed.color.data();
+        for (uint32_t y = 0; y < seed.height; y += 8u) {
+            const uint32_t pageY = basePage + (y >> 5u) * fbw;
+            const auto& blkRow = kGsBlockTableC32[(y >> 3u) & 3u];
+            uint8_t* rowDstBase = dstBase + size_t(y) * dstRowBytes;
+            for (uint32_t x = 0; x < seed.width; x += 8u) {
+                const uint32_t page = pageY + (x >> 6u);
+                const uint32_t blockId = blkRow[(x >> 3u) & 7u];
+                const uint32_t blockByteAddr = (((page << 11u) + (blockId << 6u)) << 2u) & vramMask;
+                const uint8_t* blkSrc = vramPtr + blockByteAddr;
+                uint8_t* d = rowDstBase + size_t(x) * 4u;
+                for (unsigned ry = 0; ry < 8u; ++ry) {
+                    const uint8_t* s = blkSrc + kRowByteOffsets[ry];
+                    std::memcpy(d + 0,  s + 0,  8);
+                    std::memcpy(d + 8,  s + 16, 8);
+                    std::memcpy(d + 16, s + 32, 8);
+                    std::memcpy(d + 24, s + 48, 8);
+                    d += dstRowBytes;
+                }
+            }
+        }
+        if (depth) {
+            const bool fastZ16 = depth->psm == GS_PSM_Z16 || depth->psm == GS_PSM_Z16S;
+            const bool shiftS = depth->psm == GS_PSM_Z16S;
+            const uint32_t zBase = depth->zbp * GSMem::BLOCKS_PER_PAGE;
+            uint8_t* zDst = seed.depth.data();
+            if (fastZ16) {
+                for (uint32_t y = 0; y < seed.height; ++y) {
+                    for (uint32_t x = 0; x < seed.width; ++x) {
+                        const uint32_t addr = fastAddressByteZ16(shiftS, zBase, fbw, x, y);
+                        const std::size_t idx = (std::size_t(y) * seed.width + x) * 4u;
+                        zDst[idx] = vramPtr[addr];
+                        zDst[idx + 1] = vramPtr[addr + 1];
+                    }
+                }
+            } else {
+                GSMem::TexturePageCache depthCache;
+                for (uint32_t y = 0; y < seed.height; ++y) {
+                    for (uint32_t x = 0; x < seed.width; ++x) {
+                        const auto z = GSMem::ReadTexture(depthCache, vramPtr, depth->psm, zBase, fbw, x, y);
+                        const std::size_t idx = (std::size_t(y) * seed.width + x) * 4u;
+                        zDst[idx] = uint8_t(z);
+                        zDst[idx + 1] = uint8_t(z >> 8);
+                    }
+                }
+            }
+        }
+        return seed;
+    }
     GSMem::TexturePageCache colorCache, depthCache;
     // The seed owns an immutable VRAM snapshot. A direct swizzled read can
     // supply the same bytes without copying a texture-cache page.
@@ -561,6 +664,7 @@ struct GsVBlankInterval {
     std::shared_ptr<const GsVBlankVram> finalVram;
     const void* backend{};
     uint64_t session{};
+    bool wideFieldCopy{};
 };
 
 struct GsVBlankStats {
@@ -577,6 +681,16 @@ struct GsVBlankStats {
 
     uint64_t rejectionCount() const noexcept { return rejected[1] + rejected[2] + rejected[3]; }
 };
+
+inline bool gsGpuPrimaryRequested() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("DRAKENGARD_GPU_PRIMARY");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+inline std::atomic<bool> gsGpuPrimaryArmed{false};
 
 // Both boundary sources hold the CPU backend lock. One-shot export uses the
 // display latch; live capture closes on the EE producer before it publishes VBlank.
@@ -598,21 +712,34 @@ public:
     bool ownsVBlank(const void* backend) const noexcept {
         return backend && producerBackend.load(std::memory_order_acquire) == backend;
     }
+    bool intervalSkipsCpuDraw() const noexcept {
+        return intervalSkipCpuDraw.load(std::memory_order_acquire);
+    }
     bool vblankActive() const noexcept { return producer.load(std::memory_order_acquire); }
+
+    static thread_local inline bool batchLocked = false;
+    void lockBatch() { mutex.lock(); batchLocked = true; }
+    void unlockBatch() noexcept { batchLocked = false; mutex.unlock(); }
 
     template<class Snapshot>
     void draw(const void* backend, const GSPrimitiveBatch& batch, Snapshot snapshot,
-              std::span<const uint8_t> vram = {}) {
+              std::span<const uint8_t> vram = {},
+              const GSMem::TexturePageCache* textureCache = nullptr) {
         if (!active()) return;
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex, std::defer_lock);
+        if (!batchLocked) lock.lock();
         if (owner != backend) return;
-        const auto started = Clock::now();
+        const std::size_t drawIndex = frame.draws.size();
+        const uint64_t timingScale = (drawIndex & 15u) == 7u ? 16u : (drawIndex == 0u ? 1u : 0u);
+        const auto started = timingScale ? Clock::now() : Clock::time_point{};
         submitStarted = started;
         if (!sawDraw && leadingVramWrite) {
             if (vram.size() == intervalVramSize) {
+                const auto tv0 = Clock::now();
                 frame.sharedInitialVram.reset();
                 frame.initialVram.assign(vram.begin(), vram.end());
                 if (producer) vblankCounters.leadingVramBytes += vram.size();
+                captureLeadVramNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - tv0).count();
             } else
                 reject(GsReplayFrame::Status::VramWrite);
             leadingVramWrite = false;
@@ -629,29 +756,56 @@ public:
             remaining -= sizeof(GsTextureSnapshot);
             ++vblankCounters.clippedDraws;
             vblankCounters.clippedTexturedDraws += batch.state.prim.tme;
-            frame.draws.push_back({batch, GsTextureSnapshot::Status::OutsideScissor, {}});
-            frame.captureTime += Clock::now() - started;
+            frame.draws.emplace_back(batch, GsTextureSnapshot::Status::OutsideScissor,
+                                     std::shared_ptr<const std::vector<uint8_t>>{});
+            if (timingScale) frame.captureTime += (Clock::now() - started) * timingScale;
             return;
         }
-        auto draw = snapshot();
+        const auto ts0 = timingScale ? Clock::now() : Clock::time_point{};
+        auto draw = [&] {
+            const GsActiveCaptureVramScope vramScope(vram, textureCache);
+            return snapshot();
+        }();
+        if (timingScale)
+            captureSnapNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - ts0).count() * timingScale;
         std::size_t bytes = sizeof(GsTextureSnapshot);
         if (draw.rgba) {
             const auto& state = batch.state;
             const uint64_t key = state.context.tex0.tbp0 | (uint64_t(state.textureWidth) << 16) |
                                  (uint64_t(state.textureHeight) << 32) | (uint64_t(draw.encoding) << 48);
-            const auto [first, last] = textures.equal_range(key);
-            const auto same = std::find_if(first, last, [&](const auto& candidate) {
-                return candidate.second.pixels.get() == draw.rgba.get() || *candidate.second.pixels == *draw.rgba;
-            });
-            if (same != last) {
-                draw.rgba = same->second.pixels;
+            const auto* rawPtr = draw.rgba.get();
+            const std::size_t slot = (reinterpret_cast<std::uintptr_t>(rawPtr) >> 6u) & 15u;
+            if (texPtrCache[slot].key == key && texPtrCache[slot].ptr == rawPtr) {
+                // Fast direct-mapped pointer hit: identical shared_ptr already recorded in this frame
             } else {
-                bytes += draw.rgba->size();
-                if (bytes <= remaining) {
-                    textures.emplace(key, CapturedTexture{draw.rgba, state.context.tex0.psm});
-                    if (draw.encoding != GsSnapshotEncoding::Rgba && draw.validTexturePayload()) {
-                        ++compactImages;
-                        compactSavings += std::size_t(state.textureWidth) * state.textureHeight * 4 - draw.rgba->size();
+                const auto [first, last] = textures.equal_range(key);
+                auto same = std::find_if(first, last, [&](const auto& candidate) {
+                    return candidate.second.pixels.get() == rawPtr;
+                });
+                if (same != last) {
+                    draw.rgba = same->second.pixels;
+                    texPtrCache[slot] = {key, draw.rgba.get()};
+                } else {
+                    const uint64_t byteHash = hashReplayTextureBytes(*draw.rgba);
+                    same = std::find_if(first, last, [&](const auto& candidate) {
+                        return candidate.second.byteHash == byteHash &&
+                               candidate.second.pixels->size() == draw.rgba->size() &&
+                               *candidate.second.pixels == *draw.rgba;
+                    });
+                    if (same != last) {
+                        draw.rgba = same->second.pixels;
+                        texPtrCache[slot] = {key, draw.rgba.get()};
+                    } else {
+                        bytes += draw.rgba->size();
+                        if (bytes <= remaining) {
+                            textures.emplace(key, CapturedTexture{draw.rgba, byteHash, state.context.tex0.psm});
+                            texPtrCache[slot] = {key, draw.rgba.get()};
+                            if (draw.encoding != GsSnapshotEncoding::Rgba &&
+                                draw.status == GsTextureSnapshot::Status::Decoded && draw.rgba) {
+                                ++compactImages;
+                                compactSavings += std::size_t(state.textureWidth) * state.textureHeight * 4 - draw.rgba->size();
+                            }
+                        }
                     }
                 }
             }
@@ -661,17 +815,45 @@ public:
             return;
         }
         remaining -= bytes;
-        frame.draws.push_back(std::move(draw));
-        frame.captureTime += Clock::now() - started;
+        if constexpr (std::is_same_v<decltype(draw), GsSnapshotCache::SnapshotPayload>) {
+            frame.draws.emplace_back(batch, draw.status, std::move(draw.rgba), draw.matchesVram, draw.encoding);
+        } else {
+            frame.draws.push_back(std::move(draw));
+        }
+        if (timingScale) frame.captureTime += (Clock::now() - started) * timingScale;
     }
 
-    void recordCpuDraw(const void* backend, Clock::time_point drawStart, Clock::time_point end) {
-        std::lock_guard lock(mutex);
+    void recordCpuDraw(const void* backend, Clock::time_point drawStart, Clock::time_point end,
+                       uint64_t scaleFactor = 1, const GSPrimitiveBatch* batch = nullptr) {
+        std::unique_lock lock(mutex, std::defer_lock);
+        if (!batchLocked) lock.lock();
         if (owner != backend || frame.status != GsReplayFrame::Status::Complete) return;
-        frame.cpuDrawTime += end - drawStart;
-        if (producer && submitStarted != Clock::time_point{})
-            frame.drawOverlap.submit(submitStarted, end);
+        if (drawStart != Clock::time_point{}) {
+            frame.cpuDrawTime += (end - drawStart) * scaleFactor;
+            if (producer && submitStarted != Clock::time_point{})
+                frame.drawOverlap.submit(submitStarted, end);
+            else if (producer)
+                ++frame.drawOverlap.commands;
+        } else if (producer) {
+            ++frame.drawOverlap.commands;
+        }
+        if (batch && batch->state.context.frame.fbw < 8u) {
+            ++auxCpuDraws;
+            const auto ptype = batch->state.prim.type;
+            if (ptype == GS_PRIM_SPRITE) ++auxCpuSprites;
+            else if (ptype >= GS_PRIM_TRIANGLE && ptype <= GS_PRIM_TRIFAN) ++auxCpuTris;
+            if (batch->state.prim.tme) ++auxCpuTme;
+            if (batch->state.context.zbuf.psm == GS_PSM_Z24) ++auxCpuZ24;
+        }
         submitStarted = {};
+    }
+
+    struct AuxCpuDrawStats { uint64_t total{}, tris{}, sprites{}, tme{}, z24{}; };
+    AuxCpuDrawStats takeAuxCpuDrawStats() {
+        std::lock_guard lock(mutex);
+        AuxCpuDrawStats out{auxCpuDraws, auxCpuTris, auxCpuSprites, auxCpuTme, auxCpuZ24};
+        auxCpuDraws = auxCpuTris = auxCpuSprites = auxCpuTme = auxCpuZ24 = 0;
+        return out;
     }
 
     void guestFence(const void* backend, GsDrawFence reason) {
@@ -684,7 +866,8 @@ public:
     void vramWrite(const void* backend) {
         gsSnapshotCache.onVramWriteAll(backend);
         if (!active()) return;
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex, std::defer_lock);
+        if (!batchLocked) lock.lock();
         if (owner != backend) return;
         if (sawDraw) reject(GsReplayFrame::Status::VramWrite);
         else leadingVramWrite = true;
@@ -696,7 +879,8 @@ public:
                      std::span<const uint8_t> data) {
         gsSnapshotCache.onImageUpload(backend, transfer, firstPixel, data);
         if (!active()) return;
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex, std::defer_lock);
+        if (!batchLocked) lock.lock();
         if (owner != backend || frame.status != GsReplayFrame::Status::Complete) return;
         if (!sawDraw) {
             leadingVramWrite = true;
@@ -773,7 +957,7 @@ public:
     }
 
     void closeVBlank(const void* backend, const GSPresentationRequest& request,
-                     std::span<const uint8_t> vram, bool displayConfigured) {
+                     std::span<const uint8_t> vram, bool displayConfigured, bool wideFieldCopy = false) {
         std::lock_guard lock(mutex);
         if (!producer || vram.empty() || (owner && (owner != backend || frame.startTick == request.vsyncTick))) return;
         if (owner) frame.drawOverlap.fence(GsDrawFence::VBlank, Clock::now());
@@ -802,7 +986,7 @@ public:
             if (!vblankCounters.budgetFailures[source]++) vblankCounters.firstBudgetFailures[source] = *failure;
         }
         if (displayConfigured) ++vblankCounters.sharedBoundaries;
-        pending.emplace(GsVBlankInterval{std::move(*completed), request, std::move(image), backend, session});
+        pending.emplace(GsVBlankInterval{std::move(*completed), request, std::move(image), backend, session, wideFieldCopy});
     }
 
     std::optional<GsVBlankInterval> takeVBlank(const void* backend) {
@@ -825,6 +1009,14 @@ public:
         ready.reset();
         beginInterval(nullptr,0,{},false);
     }
+    std::pair<uint64_t, uint64_t> takeCaptureSubNs() {
+        std::lock_guard lock(mutex);
+        auto out = std::make_pair(captureLeadVramNs, captureSnapNs);
+        captureLeadVramNs = 0;
+        captureSnapNs = 0;
+        return out;
+    }
+
     GsVBlankStats vblankStats() {
         std::lock_guard lock(mutex);
         return vblankCounters;
@@ -893,6 +1085,12 @@ private:
         }
         auto completed = std::move(frame);
         beginInterval(backend, tick, vram, rolling && displayConfigured, std::move(image));
+        // Consecutive VBlanks usually carry similar draw counts. Allow a small
+        // increase without moving the whole list again on the last few draws.
+        if (owner && producer && completed.status == GsReplayFrame::Status::Complete) {
+            const auto count = completed.draws.size();
+            frame.draws.reserve(std::min(count + count / 8, budget / sizeof(GsTextureSnapshot)));
+        }
         return completed;
     }
 
@@ -901,10 +1099,15 @@ private:
         frame = {};
         submitStarted = {};
         textures.clear();
+        texPtrCache = {};
         sawDraw = false;
         leadingVramWrite = false;
         owner = displayConfigured ? backend : nullptr;
         producerBackend.store(producer ? owner : nullptr, std::memory_order_release);
+        const bool skipCpu = owner != nullptr && producer && gsGpuPrimaryRequested() &&
+                             gsGpuPrimaryArmed.load(std::memory_order_acquire);
+        intervalSkipCpuDraw.store(skipCpu, std::memory_order_release);
+        frame.cpuDrawsSkipped = skipCpu;
         remaining = budget;
         compactImages = compactSavings = 0;
         intervalVramSize = vram.size();
@@ -959,9 +1162,15 @@ private:
         frame.initialVram.clear();
         frame.sharedInitialVram.reset();
         textures.clear();
+        texPtrCache = {};
     }
 
     std::mutex mutex;
+    uint64_t captureLeadVramNs = 0;
+    uint64_t captureSnapNs = 0;
+    uint64_t auxCpuDraws = 0, auxCpuTris = 0, auxCpuSprites = 0, auxCpuTme = 0, auxCpuZ24 = 0;
+    struct TexPtrSlot { uint64_t key{}; const std::vector<uint8_t>* ptr{}; };
+    std::array<TexPtrSlot, 16> texPtrCache{};
     std::atomic<bool> armed = false;
     std::atomic<bool> producer = false;
     uint64_t session{};
@@ -973,11 +1182,29 @@ private:
     bool rolling = false;
     const void* owner = nullptr;
     std::atomic<const void*> producerBackend{nullptr};
+    std::atomic<bool> intervalSkipCpuDraw{false};
     Clock::time_point submitStarted{};
     std::size_t remaining{}, budget{}, intervalVramSize{}, compactImages{}, compactSavings{};
     GsReplayFrame frame;
+    static uint64_t hashReplayTextureBytes(std::span<const uint8_t> bytes) noexcept {
+        uint64_t h = 0xcbf29ce484222325ull ^ bytes.size();
+        constexpr uint64_t kMul = 0x100000001b3ull;
+        const std::size_t n = bytes.size();
+        std::size_t off = 0;
+        for (; off + 8 <= n; off += 8) {
+            uint64_t w;
+            std::memcpy(&w, bytes.data() + off, 8);
+            h = (h ^ w) * kMul;
+        }
+        for (; off < n; ++off) {
+            h = (h ^ bytes[off]) * kMul;
+        }
+        return h;
+    }
+
     struct CapturedTexture {
         std::shared_ptr<const std::vector<uint8_t>> pixels;
+        uint64_t byteHash{};
         uint8_t firstPsm;
     };
     std::unordered_multimap<uint64_t, CapturedTexture> textures;
@@ -985,6 +1212,11 @@ private:
 };
 
 inline GsFrameReplayCapture gsFrameReplayCapture;
+
+inline bool gsShouldSkipCpuDraw(bool ownsVBlank) noexcept {
+    return ownsVBlank && gsGpuPrimaryRequested() &&
+           gsFrameReplayCapture.intervalSkipsCpuDraw();
+}
 
 // Populated only by PresentFromLocalMemory on the presentation thread.
 inline thread_local GsReplayScanout* gsReplayScanout = nullptr;

@@ -71,32 +71,81 @@ void pollVirtualPadInput() {
         static unsigned traced=0;
         if (traced++<32) std::cerr << "[host-pad-key] raylib_key=" << key << '\n';
     }
+    uint8_t padSource = 0;
     if (focused) {
-        const bool gamepad=IsGamepadAvailable(0);
-        const auto button=[&](unsigned bit,int key,int pad) {
-            if (IsKeyDown(key) || pressed.at(key) || (gamepad && IsGamepadButtonDown(0,pad)))
+        const HostXInputSample xi = pollHostXInput(focused);
+        if (xi.connected) {
+            padSource |= 1u;
+            input.buttons &= uint16_t(~xi.pressedMask);
+        }
+        static std::array<RaylibGamepadSlotState, 4> rlSlots{};
+        bool rlAny = false;
+        std::array<MappedRaylibGamepad, 4> rlMapped{};
+        for (int g = 0; g < 4; ++g) {
+            if (!IsGamepadAvailable(g)) {
+                rlSlots[g] = {};
+                continue;
+            }
+            rlAny = true;
+            const int axisCount = std::clamp(GetGamepadAxisCount(g), 0, 6);
+            std::array<float, 6> raw{};
+            for (int a = 0; a < axisCount; ++a) raw[a] = GetGamepadAxisMovement(g, a);
+            rlMapped[g] = mapRaylibGamepadAxes(rlSlots[g], axisCount, raw);
+            if (!rlSlots[g].logged) {
+                rlSlots[g].logged = true;
+                const char* name = GetGamepadName(g);
+                std::cerr << "[host-pad-rl] slot=" << g << " name=\"" << (name ? name : "")
+                          << "\" axes=" << axisCount << " dsDirectInput=" << rlSlots[g].dsDirectInputLayout
+                          << " raw=[" << raw[0] << ',' << raw[1] << ',' << raw[2] << ','
+                          << raw[3] << ',' << raw[4] << ',' << raw[5] << "]\n";
+            }
+            if (rlMapped[g].l2) input.buttons &= uint16_t(~(1u << 8));
+            if (rlMapped[g].r2) input.buttons &= uint16_t(~(1u << 9));
+        }
+        if (rlAny) padSource |= 2u;
+        const auto anyRlButton=[&](int pad) {
+            if (!rlAny) return false;
+            for (int g=0;g<4;++g) {
+                if (IsGamepadAvailable(g) && IsGamepadButtonDown(g,pad)) return true;
+            }
+            return false;
+        };
+        const auto button=[&](unsigned bit,int key,int vk,int pad) {
+            if (IsKeyDown(key) || pressed.at(key) || (vk && isHostVkDown(vk,focused)) || anyRlButton(pad))
                 input.buttons&=uint16_t(~(1u<<bit));
         };
-        button(0,KEY_BACKSPACE,GAMEPAD_BUTTON_MIDDLE_LEFT);
-        button(1,KEY_TWO,GAMEPAD_BUTTON_LEFT_THUMB); button(2,KEY_FOUR,GAMEPAD_BUTTON_RIGHT_THUMB);
-        button(3,KEY_ENTER,GAMEPAD_BUTTON_MIDDLE_RIGHT);
-        button(4,KEY_UP,GAMEPAD_BUTTON_LEFT_FACE_UP); button(5,KEY_RIGHT,GAMEPAD_BUTTON_LEFT_FACE_RIGHT);
-        button(6,KEY_DOWN,GAMEPAD_BUTTON_LEFT_FACE_DOWN); button(7,KEY_LEFT,GAMEPAD_BUTTON_LEFT_FACE_LEFT);
-        button(8,KEY_ONE,GAMEPAD_BUTTON_LEFT_TRIGGER_2); button(9,KEY_THREE,GAMEPAD_BUTTON_RIGHT_TRIGGER_2);
-        button(10,KEY_Q,GAMEPAD_BUTTON_LEFT_TRIGGER_1); button(11,KEY_E,GAMEPAD_BUTTON_RIGHT_TRIGGER_1);
-        button(12,KEY_V,GAMEPAD_BUTTON_RIGHT_FACE_UP); button(13,KEY_C,GAMEPAD_BUTTON_RIGHT_FACE_RIGHT);
-        button(14,KEY_X,GAMEPAD_BUTTON_RIGHT_FACE_DOWN); button(15,KEY_Z,GAMEPAD_BUTTON_RIGHT_FACE_LEFT);
-        const auto axis=[&](unsigned index,int padAxis,int negative,int positive) {
-            float value=gamepad ? GetGamepadAxisMovement(0,padAxis) : 0.f;
-            if (std::abs(value)<0.15f) value=0;
-            if (IsKeyDown(negative)) value=-1; if (IsKeyDown(positive)) value=1;
+        button(0,KEY_BACKSPACE,0x08,GAMEPAD_BUTTON_MIDDLE_LEFT);
+        button(1,KEY_TWO,'2',GAMEPAD_BUTTON_LEFT_THUMB); button(2,KEY_FOUR,'4',GAMEPAD_BUTTON_RIGHT_THUMB);
+        button(3,KEY_ENTER,0x0D,GAMEPAD_BUTTON_MIDDLE_RIGHT);
+        button(4,KEY_UP,0,GAMEPAD_BUTTON_LEFT_FACE_UP); button(5,KEY_RIGHT,0,GAMEPAD_BUTTON_LEFT_FACE_RIGHT);
+        button(6,KEY_DOWN,0,GAMEPAD_BUTTON_LEFT_FACE_DOWN); button(7,KEY_LEFT,0,GAMEPAD_BUTTON_LEFT_FACE_LEFT);
+        button(8,KEY_ONE,'1',GAMEPAD_BUTTON_LEFT_TRIGGER_2); button(9,KEY_THREE,'3',GAMEPAD_BUTTON_RIGHT_TRIGGER_2);
+        button(10,KEY_Q,'Q',GAMEPAD_BUTTON_LEFT_TRIGGER_1); button(11,KEY_E,'E',GAMEPAD_BUTTON_RIGHT_TRIGGER_1);
+        button(12,KEY_V,'V',GAMEPAD_BUTTON_RIGHT_FACE_UP); button(13,KEY_C,'C',GAMEPAD_BUTTON_RIGHT_FACE_RIGHT);
+        button(14,KEY_X,'X',GAMEPAD_BUTTON_RIGHT_FACE_DOWN); button(15,KEY_Z,'Z',GAMEPAD_BUTTON_RIGHT_FACE_LEFT);
+        const auto axis=[&](unsigned index,int negative,int negVk,int positive,int posVk) {
+            float value = xi.connected ? xi.axes[index] : 0.f;
+            if (rlAny) {
+                for (int g=0;g<4;++g) {
+                    if (!rlSlots[g].connected) continue;
+                    const float rv = rlMapped[g].axes[index];
+                    if (std::abs(rv) > std::abs(value)) value = rv;
+                }
+            }
+            if (IsKeyDown(negative) || pressed.at(negative) || isHostVkDown(negVk,focused)) input.keyboardAxes[index]=0;
+            if (IsKeyDown(positive) || pressed.at(positive) || isHostVkDown(posVk,focused)) input.keyboardAxes[index]=255;
+            if (input.keyboardAxes[index]!=127) {
+                input.axes[index]=input.keyboardAxes[index];
+                return;
+            }
             input.axes[index]=uint8_t(std::clamp(std::lround(127+(value>0?128:127)*value),0l,255l));
         };
-        axis(0,GAMEPAD_AXIS_RIGHT_X,KEY_J,KEY_L); axis(1,GAMEPAD_AXIS_RIGHT_Y,KEY_I,KEY_K);
-        axis(2,GAMEPAD_AXIS_LEFT_X,KEY_A,KEY_D); axis(3,GAMEPAD_AXIS_LEFT_Y,KEY_W,KEY_S);
+        axis(0,KEY_J,'J',KEY_L,'L'); axis(1,KEY_I,'I',KEY_K,'K');
+        axis(2,KEY_A,'A',KEY_D,'D'); axis(3,KEY_W,'W',KEY_S,'S');
         constexpr unsigned pressureBits[]{5,7,4,6,12,13,14,15,10,11,8,9};
         for (unsigned i=0;i<12;++i) input.pressure[i]=(input.buttons&(1u<<pressureBits[i]))?0:255;
     }
+    writeHostPadHudSnapshot(HostPadHudSnapshot{padSource, input.axes[2], input.axes[3], input.axes[0], input.axes[1], input.buttons});
     static uint16_t previous=0xffff;
     if (input.buttons!=previous) {
         std::cerr << "[host-pad-input] buttons=0x" << std::hex << input.buttons << std::dec

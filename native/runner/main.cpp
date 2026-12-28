@@ -1,5 +1,6 @@
 #include "ps2_runtime.h"
 #include "verify_input.h"
+#include "game_picture_aspect.h"
 #include "iop_bridge.h"
 #include "firmware_functions.h"
 #include "capture/guest_frame_capture.h"
@@ -25,21 +26,25 @@ int main(int argc, char** argv) {
             return 2;
         }
         std::cout << "Verified Europe ELF SHA-256" << std::endl;
+        drakengard::enableVerifiedGamePicture();
+        drakengard::VerifiedDisc disc;
         if (argc >= 3) {
-            if (!verifyEuropeIso(argv[2])) {
+            disc = drakengard::openEuropeDisc(std::filesystem::path(argv[2]));
+            if (!disc) {
                 std::cerr << "Native input refused: cannot hash file or wrong Europe ISO SHA-256\n";
                 return 2;
             }
             std::cout << "Verified Europe ISO SHA-256" << std::endl;
             PS2Runtime::IoPaths paths;
-            paths.cdImage = argv[2];
+            paths.cdImage = disc->path();
             PS2Runtime::setIoPaths(paths);
         }
         if (argc >= 11) {
             drakengard::prepareCooperativeIop({argv[3], argv[4], argv[5], argv[6],
-                argv[7], argv[8], argv[9], argv[10], argv[2]});
+                argv[7], argv[8], argv[9], argv[10], disc});
         }
         auto runtime = std::make_unique<PS2Runtime>();
+        drakengard::bindGamePictureGs(&runtime->gs());
         struct Diagnostics {
             unsigned frames{};
             GuestFrameCapture capture;

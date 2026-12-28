@@ -75,12 +75,12 @@ def send(run, buttons, hold, axes=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", type=int, required=True, choices=range(1, 1000))
+    parser.add_argument("--run", type=int, required=True, metavar="1..999", choices=range(1, 1000))
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--press", nargs="+", choices=tuple(BUTTONS))
     action.add_argument("--release", action="store_true")
     action.add_argument("--axes",type=int,nargs=4,choices=range(256),metavar=("RX","RY","LX","LY"))
-    parser.add_argument("--hold-ms", type=int, default=1000, choices=range(1, 10001))
+    parser.add_argument("--hold-ms", type=int, default=1000, metavar="1..10000", choices=range(1, 10001))
     args = parser.parse_args()
     mask = 0xffff
     for name in args.press or ():

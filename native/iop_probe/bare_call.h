@@ -6,11 +6,12 @@
 #include "iop_diagnostics.h"
 #include "execution_budget.h"
 
-struct BareCallResult { uint32_t value{}, instructions{}; bool completed{true}; };
+struct BareCallResult { uint32_t value{}; uint64_t instructions{}; bool completed{true}; };
 struct BareCallState {
     ps2x::iop::detail::IopCpuState cpu;
     const ps2x::iop::detail::IopMemory* memory{};
-    uint32_t instructions{}, codeBegin{}, codeEnd{}, entry{}, gp{}, argument{};
+    uint64_t instructions{};
+    uint32_t codeBegin{}, codeEnd{}, entry{}, gp{}, argument{};
     IopExecutionBudget budget;
 };
 
@@ -44,7 +45,7 @@ inline BareCallResult bareCall(ps2x::iop::detail::IopMemory& memory, uint32_t en
                state.entry != entry || state.gp != gp || state.argument != argument) {
         throw std::runtime_error("IOP resume context changed its memory or call contract");
     }
-    const uint32_t sliceBegin = state.instructions;
+    const uint64_t sliceBegin = state.instructions;
     for (auto& steps = state.instructions; steps < state.budget.deadline() && steps - sliceBegin < sliceInstructions; ++steps) {
         if (cpu.pc == ReturnBoundary) return {cpu.gpr[2], steps};
         if ((state.budget.inReboot() || state.budget.inRuntime()) && steps % 1000000 == 0)
@@ -67,7 +68,7 @@ inline BareCallResult bareCall(ps2x::iop::detail::IopMemory& memory, uint32_t en
         const bool romCode = devices.rom && devices.rom->ownsCode(cpu.pc);
         const bool moduleCode = devices.ramCode && devices.ramCode->allows(memory, cpu.pc);
         if (!romCode && !moduleCode && (((physical < codeBegin || uint64_t(physical) + 4 > codeEnd) && !vector) || (cpu.pc & 3) ||
-            !memory.ownsRamRange(physical, 4))) {
+            !memory.ownsRamWord(physical))) {
             std::cerr << "[bootstrap-execution-blocker] steps=" << steps << " pc=0x" << std::hex << cpu.pc
                       << " physical=0x" << physical << " ra=0x" << cpu.gpr[31]
                       << " a0=0x" << cpu.gpr[4] << " a1=0x" << cpu.gpr[5]
@@ -84,16 +85,56 @@ inline BareCallResult bareCall(ps2x::iop::detail::IopMemory& memory, uint32_t en
             ~FetchRestore() { if (slot) memory.write32(slot->first, slot->second); }
         } fetch{memory, {}};
         if (romCode) fetch.slot = devices.rom->stage(memory, cpu.pc, 0x23);
-        if (!romCode) {
+        const uint32_t instruction = memory.read32(cpu.pc);
+        // The pinned import decoder only accepts a JR $ra as the first stub word.
+        // Use the live word already needed by the bus to skip the usual miss.
+        constexpr uint32_t ImportStubJump = 0x03e00008u;
+        if (!romCode && instruction == ImportStubJump) {
             if (const auto call = imports.decode(cpu.pc))
                 iop_diagnostics::unresolvedImport(memory, cpu, *call, codeBegin, codeEnd);
         }
-        const uint32_t instruction = memory.read32(cpu.pc);
-        const auto effects = bus.prepare(cpu, instruction, steps);
+        // Fast-forward a pure 2-instruction self-branch idle loop (e.g., `b self; nop`,
+        // `beq $zero,$zero,self; nop`, `blez $zero,self; nop`, or `j self; nop`) when no
+        // IRQ/DMA/timer/SPU-sample event can occur. Preserves exact step count, timer
+        // cycles, budget accounting, and PC alignment.
+        const bool isSelfBranch = instruction == 0x1000ffffu || instruction == 0x0401ffffu ||
+            instruction == 0x1800ffffu ||
+            ((instruction >> 26) == 2u &&
+             ((((cpu.pc + 4u) & 0xf0000000u) | ((instruction & 0x03ffffffu) << 2u)) == cpu.pc));
+        if (!romCode && !cpu.branchPending && !cpu.pendingLoad && isSelfBranch &&
+            physical + 8u <= IopMemory::RamSize && memory.ownsRamWord(physical + 4u) &&
+            memory.read32(cpu.pc + 4u) == 0u &&
+            (moduleCode ? devices.ramCode->allows(memory, cpu.pc + 4u)
+                        : ((vector && exceptions->vectorOwns(memory, physical + 4u)) ||
+                           (physical >= codeBegin && uint64_t(physical) + 8u <= codeEnd)))) {
+            const uint64_t budgetRem = state.budget.deadline() - steps;
+            const uint64_t sliceRem = sliceInstructions - (steps - sliceBegin);
+            const uint64_t nextLog = (state.budget.inReboot() || state.budget.inRuntime())
+                ? (1000000ull - (steps % 1000000ull)) : UINT64_MAX;
+            const uint64_t maxSpan = std::min({budgetRem, sliceRem, nextLog, uint64_t{65536u}});
+            if (maxSpan >= 4u) {
+                const uint32_t quiet = bus.maxQuietIdleCycles(static_cast<uint32_t>(maxSpan));
+                const uint32_t pairCycles = quiet & ~1u;
+                if (pairCycles >= 2u) {
+                    bus.advanceDevicesQuiet(pairCycles);
+                    steps += pairCycles - 1u; // loop header increments steps by 1
+                    continue;
+                }
+            }
+        }
         const uint32_t previous = cpu.pc;
-        const bool running = core.executeInstruction(cpu);
-        bus.complete(cpu, effects);
-        if (!cpu.exception && effects.bootEndRise && state.budget.inReboot() &&
+        bool bootEndRise = false;
+        bool running;
+        if (IopDataBus::accessesData(instruction)) {
+            const auto effects = bus.prepare(cpu, instruction, steps);
+            running = core.executeInstruction(cpu);
+            bus.complete(cpu, effects);
+            bootEndRise = effects.bootEndRise;
+        } else {
+            running = core.executeInstruction(cpu);
+            bus.advanceDevices();
+        }
+        if (!cpu.exception && bootEndRise && state.budget.inReboot() &&
             devices.sif->observedBootEnds() == 2) {
             state.budget.retiredRebootCompletion(steps + 1);
             std::cerr << "[iop-runtime-budget] begin=" << steps + 1 << " deadline=" << state.budget.deadline()

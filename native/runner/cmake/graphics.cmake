@@ -171,6 +171,12 @@ drakengard_replace_pinned(graphics_clut_measured
     [=[    const auto snapshotTexture = [&](bool compact = false) {
         const auto& state = batch.state;
         const auto& tex = state.context.tex0;
+        if (state.prim.tme && (tex.psm == GS_PSM_CT32 || tex.psm == GS_PSM_CT24) && ((state.context.tex1 >> 2) & 7u) == 0u &&
+            std::has_single_bit(state.textureWidth) && std::has_single_bit(state.textureHeight) &&
+            state.textureWidth >= 8u && state.textureWidth <= 1024u &&
+            state.textureHeight >= 8u && state.textureHeight <= 1024u) {
+            return drakengard::snapshotGsC32Rows(batch, m_texturePageCache, m_vram);
+        }
         const auto lookup = [&](uint8_t index) {
             return LookupCLUT(state, index, tex.cpsm, tex.csm, tex.csa, tex.psm);
         };
@@ -179,13 +185,30 @@ drakengard_replace_pinned(graphics_clut_measured
         if ((tex.psm == GS_PSM_T8 && texels >= 512) || (tex.psm == GS_PSM_T4 && texels >= 32))
             palette = drakengard::buildGsFastClut(state, m_clut, lookup);
         const auto encoding = drakengard::gsLiveTextureEncoding(state, compact);
+        if (encoding == drakengard::GsSnapshotEncoding::Palette8 && tex.psm == GS_PSM_T8 &&
+            ((state.context.tex1 >> 2) & 7u) == 0u) {
+            return drakengard::snapshotGsP8Compact(batch, m_texturePageCache, m_vram,
+                [&](uint8_t index) { return palette ? palette->entries[index] : lookup(index); });
+        }
+        if (encoding == drakengard::GsSnapshotEncoding::Palette4 && tex.psm == GS_PSM_T4 &&
+            ((state.context.tex1 >> 2) & 7u) == 0u) {
+            return drakengard::snapshotGsP4Compact(batch, m_texturePageCache, m_vram,
+                [&](uint8_t index) { return palette ? palette->entries[index] : lookup(index); });
+        }
+        if (tex.psm == GS_PSM_CT32 && state.prim.tme && state.textureWidth >= 8 &&
+            std::has_single_bit(state.textureWidth) && std::has_single_bit(state.textureHeight) &&
+            state.textureWidth <= 1024 && state.textureHeight <= 1024 && !((state.context.tex1 >> 2) & 7))
+            return drakengard::snapshotGsC32Rows(batch, m_texturePageCache, m_vram);
         return drakengard::snapshotGsTexture(batch, m_texturePageCache, m_vram,
             [&](unsigned x, unsigned y, const auto& readCached, bool compareVram) -> std::pair<uint32_t, bool> {
-                if (tex.psm == GS_PSM_CT32) {
+                if (tex.psm == GS_PSM_CT32 || tex.psm == GS_PSM_CT24) {
                     const auto address = drakengard::fastAddressByteC32(tex.tbp0, tex.tbw, x, y);
                     const auto* bytes = readCached(address);
                     uint32_t value;
                     std::memcpy(&value, bytes, sizeof(value));
+                    if (tex.psm == GS_PSM_CT24) {
+                        return {applyTexa(state.texa, GS_PSM_CT24, value & 0x00FFFFFFu), false};
+                    }
                     return {value, compareVram &&
                                    (bytes == m_vram + address || std::memcmp(bytes, m_vram + address, sizeof(value)) == 0)};
                 }
@@ -203,8 +226,8 @@ drakengard_replace_pinned(graphics_clut_measured
     };
     drakengard::gsFrameReplayCapture.draw(this, batch, [&] {
         const bool compact = drakengard::gsFrameReplayCapture.ownsVBlank(this);
-        return drakengard::gsSnapshotCache.get(this, batch, [&] { return snapshotTexture(compact); }, compact);
-    }, {m_vram, m_vramSize});
+        return drakengard::gsSnapshotCache.getPayload(this, batch, [&] { return snapshotTexture(compact); }, compact);
+    }, {m_vram, m_vramSize}, &m_texturePageCache);
     if (const auto* sink = drakengard::GsTextureSnapshotScope::active)
     {
         sink->submit(snapshotTexture());
@@ -216,7 +239,6 @@ drakengard_replace_pinned(graphics_clut_measured
 drakengard_replace_pinned(graphics_clut_measured
     "    SnapshotVram(snapshot);\n    if (snapshot.empty())"
     [=[    std::optional<drakengard::GsReplayFrame> replay;
-    auto& capture = drakengard::gsFrameReplayCapture;
     const auto displayConfigured = [&] {
         const auto pmode = decodePmode(request.pmode);
         return (pmode.enableCrt1 && hasDisplaySetup(request.display1, decodeDisplayFrame(request.dispfb1))) ||
@@ -224,13 +246,24 @@ drakengard_replace_pinned(graphics_clut_measured
     };
     if (drakengard::gsProducerVBlankTick) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_vram && m_vramSize)
-            capture.closeVBlank(this, request, {m_vram, m_vramSize}, displayConfigured());
+        if (m_vram && m_vramSize && !capture.active()) {
+            auto& pending = drakengard::cpuScanout;
+            pending.bytes.assign(m_vram, m_vram + m_vramSize);
+            pending.request = request;
+            pending.wide = drakengard::gsPictureAtVBlank;
+            pending.backend = this;
+        } else if (m_vram && m_vramSize && capture.vblankActive())
+            capture.closeVBlank(this, request, {m_vram, m_vramSize}, displayConfigured(), drakengard::gsPictureAtVBlank);
         return {};
     }
     auto* completed = drakengard::gsDisplayVBlankInterval;
     if (completed) {
         replay.emplace(std::move(completed->frame));
+    }
+    else if (gpuPrimaryHoldOddVBlank)
+    {
+        // GPU-primary odd VBlank: presenter holds the last HD FBO texture;
+        // skip the 4 MB VRAM copy and CPU scanout.
     }
     else if (capture.active() && !capture.vblankActive())
     {
@@ -242,16 +275,22 @@ drakengard_replace_pinned(graphics_clut_measured
             replay = capture.boundary(this, request.vsyncTick, snapshot, displayConfigured());
         }
     }
-    else
+    else if (drakengard::consumeCpuScanout) {
+        snapshot.swap(drakengard::cpuScanout.bytes);
+        drakengard::cpuScanout.backend = nullptr;
+    } else
         SnapshotVram(snapshot);
-    if (completed ? !completed->finalVram : snapshot.empty())]=] "GS frame replay VRAM boundary")
+    // The backing and its layout have both been copied. Decode outside the
+    // frontend lock so the next guest frame can already submit.
+    drakengard::unlockGsPictureSnapshot();
+    if (!gpuPrimaryHoldOddVBlank && (completed ? !completed->finalVram : snapshot.empty()))]=] "GS frame replay VRAM boundary")
 drakengard_replace_pinned(graphics_clut_measured
     "    snapshotBackend.Initialize(snapshot.data(), static_cast<uint32_t>(snapshot.size()));"
     [=[    thread_local std::shared_ptr<const drakengard::GsVBlankVram> boundImage;
     if (completed) {
         completed->finalVram->bindForScanout(snapshotBackend);
         boundImage = completed->finalVram;
-    } else {
+    } else if (!gpuPrimaryHoldOddVBlank) {
         snapshotBackend.Initialize(snapshot.data(), static_cast<uint32_t>(snapshot.size()));
         boundImage.reset();
     }]=]
@@ -275,13 +314,86 @@ drakengard_replace_pinned(graphics_clut_measured
     else
         capture.publish(std::move(*replay));
     return result;]=] "GS frame replay scanout boundary")
+# DISPFB is the display source even during a fade. A draw context may
+# contain an unrelated offscreen pass, including the next scene's sky.
+drakengard_replace_pinned(graphics_clut_measured
+    [=[        if (!usedPreferred && displayFrame.fbp == 0u && countNonBlackPixels(pixels, width, height) == 0u)
+        {
+            for (const GSFrameReg &candidate : request.contextFrames)
+            {
+                if (candidate.fbp == selected.fbp && candidate.fbw == selected.fbw && candidate.psm == selected.psm)
+                    continue;
+                std::vector<uint8_t> candidatePixels;
+                if (!CopyFrameToHostRgba(candidate, width, readHeight, candidatePixels, preserveAlpha, true, true, 0u, 0u))
+                    continue;
+                if (countNonBlackPixels(candidatePixels, width, height) == 0u)
+                    continue;
+                selected = candidate;
+                pixels.swap(candidatePixels);
+                break;
+            }
+        }]=]
+    [=[        if (auto* trace = drakengard::gsSelectingPicture)
+            trace->blackDisplay = countNonBlackPixels(pixels, width, readHeight) == 0u;]=]
+    "honour black scanout without substituting draw targets")
 drakengard_replace_pinned(graphics_clut_measured
     "            result.sourceFbp = selected1.fbp;\n            return result;"
-    "            result.sourceFbp = selected1.fbp;\n            if (auto* scanout = drakengard::gsReplayScanout)\n                scanout->kind = drakengard::GsReplayScanout::Kind::Composite;\n            return result;"
+    [=[            result.sourceFbp = selected1.fbp;
+            if (auto* trace = drakengard::gsSelectingPicture) {
+                trace->path = "composite"; trace->display = displayFrame1; trace->selected = selected1;
+                trace->x = origin1.x; trace->y = origin1.y; trace->width = result.width; trace->height = result.height;
+                trace->readRows = gsScanoutReadHeight(result.height, request.smode2);
+            }
+            if (auto* scanout = drakengard::gsReplayScanout)
+                scanout->kind = drakengard::GsReplayScanout::Kind::Composite;
+            return result;]=]
     "GS composite scanout selection")
 drakengard_replace_pinned(graphics_clut_measured
-    "    result.sourceFbp = selected.fbp;\n    return result;"
-    [=[    result.sourceFbp = selected.fbp;
+    [=[    GSFrameReg selected = displayFrame;
+    if (!copySource(displayFrame, origin, result.width, result.height, true, false, selected, result.pixels, result.usedPreferred))
+        return {};
+    if (fieldMode)
+        applyFieldPresentation(result.pixels, result.width, result.height, oddField);
+    normalizePresentationAlpha(result.pixels, result.width, result.height);
+    result.displayFbp = displayFrame.fbp;
+    result.sourceFbp = selected.fbp;]=]
+    [=[    GSFrameReg selected = displayFrame;
+    const bool skipCpuScanout =
+        (drakengard::gsReplayScanout != nullptr ||
+         (drakengard::gsPictureSourceWide && drakengard::gsFrameReplayCapture.vblankActive())) &&
+        !request.hasPreferredSource &&
+        drakengard::gsGpuPrimaryRequested() &&
+        drakengard::gsGpuPrimaryArmed.load(std::memory_order_acquire);
+    if (skipCpuScanout) {
+        result.pixels.assign(4u, 0u);
+        result.displayFbp = displayFrame.fbp;
+        result.sourceFbp = selected.fbp;
+        result.usedPreferred = false;
+    } else {
+        if (!copySource(displayFrame, origin, result.width, result.height, true, false, selected, result.pixels, result.usedPreferred))
+            return {};
+        if (fieldMode)
+            applyFieldPresentation(result.pixels, result.width, result.height, oddField);
+        normalizePresentationAlpha(result.pixels, result.width, result.height);
+        result.displayFbp = displayFrame.fbp;
+        result.sourceFbp = selected.fbp;
+    }]=]
+    "GPU-primary CPU scanout skip")
+drakengard_replace_pinned(graphics_clut_measured
+    "        result.sourceFbp = selected.fbp;\n    }\n    return result;"
+    [=[        result.sourceFbp = selected.fbp;
+    }
+    if (auto* trace = drakengard::gsSelectingPicture) {
+        const bool alternate = selected.fbp != displayFrame.fbp || selected.fbw != displayFrame.fbw || selected.psm != displayFrame.psm;
+        trace->path = result.usedPreferred ? "preferred" : alternate ? "black-alternate" : "display";
+        trace->display = displayFrame; trace->selected = selected; trace->usedPreferred = result.usedPreferred;
+        trace->x = origin.x; trace->y = origin.y; trace->width = result.width; trace->height = result.height;
+        trace->readRows = gsScanoutReadHeight(result.height, request.smode2);
+    }
+    if (drakengard::gsPictureSourceWide && !result.usedPreferred && displayFrame.fbp == 0 && selected.fbp == 0 &&
+        displayFrame.fbw == 10 && selected.fbw == 10 && displayFrame.psm == GS_PSM_CT32 && selected.psm == GS_PSM_CT32 &&
+        !origin.x && !origin.y && result.width == 640 && gsScanoutReadHeight(result.height, request.smode2) == 256)
+        drakengard::gsLatchedPictureAspect = drakengard::GamePictureAspect::Wide16x9;
     if (auto* scanout = drakengard::gsReplayScanout)
     {
         using Kind = drakengard::GsReplayScanout::Kind;
@@ -322,12 +434,18 @@ drakengard_replace_pinned(graphics_clut_measured
 drakengard_replace_pinned(graphics_clut_measured
     "    DrawPrimitive(batch);\n    fragments.complete();"
     [=[    auto& capture = drakengard::gsFrameReplayCapture;
-    using CaptureClock = drakengard::GsFrameReplayCapture::Clock;
-    const auto drawStart = capture.active() ? CaptureClock::now() : CaptureClock::time_point{};
-    DrawPrimitive(batch);
-    if (drawStart != CaptureClock::time_point{})
-        capture.recordCpuDraw(this, drawStart, CaptureClock::now());
-    drakengard::gsSnapshotCache.onDrawComplete(this, batch);
+    if (!drakengard::gsShouldSkipCpuDraw(capture.ownsVBlank(this)) || batch.state.context.frame.fbw < 8u) {
+        using CaptureClock = drakengard::GsFrameReplayCapture::Clock;
+        const bool activeCapture = capture.active();
+        thread_local uint32_t cpuDrawSampleCounter = 0;
+        const bool sampleDraw = activeCapture && ((cpuDrawSampleCounter++ & 15u) == 0u);
+        const auto drawStart = sampleDraw ? CaptureClock::now() : CaptureClock::time_point{};
+        DrawPrimitive(batch);
+        if (activeCapture)
+            capture.recordCpuDraw(this, drawStart, sampleDraw ? CaptureClock::now() : CaptureClock::time_point{},
+                                  sampleDraw ? 16u : 0u, &batch);
+        drakengard::gsSnapshotCache.onDrawComplete(this, batch);
+    }
     fragments.complete();]=]
     "GS snapshot cache draw completion hook")
 drakengard_replace_pinned(graphics_clut_measured
@@ -388,7 +506,7 @@ drakengard_replace_pinned(graphics_clut_measured
 drakengard_replace_pinned(graphics_clut_measured
     "    const auto blendBase = GSInternal::framePageBaseToBlock(ctx.frame.fbp);"
     [=[    std::optional<drakengard::GsCt32FogDepth> fogDepth;
-    if (!drakengard::gsFragmentProbe && maxX - minX >= 15 && maxY - minY >= 7 &&
+    if (!drakengard::gsFragmentProbe && ((maxX - minX >= 15 && maxY - minY >= 7) || ctx.frame.fbw < 8u) &&
         drakengard::GsCt32FogDepth::supports(state)) {
         fogDepth.emplace(state, [&](uint8_t alpha) { return classifyAlphaTest(ctx.test, alpha, ctx.frame.psm); });
     }
@@ -401,9 +519,9 @@ drakengard_replace_pinned(graphics_clut_measured
                 else
                     WritePixel(state, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);]=]
     "GS CT32 fog and depth output")
-set(graphics_clut_measured "#include \"gs_ct32_fog_depth.h\"\n${graphics_clut_measured}")
+set(graphics_clut_measured "#include \"gs_ct32_fog_depth.h\"\n#include \"gs_p4_fog_rows.h\"\n${graphics_clut_measured}")
 drakengard_replace_pinned(graphics_clut_measured
-    "    for (int y = minY; y <= maxY; ++y)\n    {\n        float py = static_cast<float>(y) + 0.5f;"
+    "    for (int y = minY; y <= maxY; ++y)\n    {\n        float py = static_cast<float>(y) + 0.5f;\n        for (int x = minX; x <= maxX; ++x)"
     [=[#if defined(DRAKENGARD_GS_BILINEAR_SSE2)
     std::optional<drakengard::GsGouraudUvTriangle> gouraudUv;
     if (simpleBlend && fastClut.valid && maxX - minX >= 15 && maxY - minY >= 7 &&
@@ -431,9 +549,20 @@ drakengard_replace_pinned(graphics_clut_measured
     }
 #endif
     int lastSampledY = -1;
+    const drakengard::GsTriangleSpanClipper spanClipper(fx0, fy0, fx1, fy1, fx2, fy2, winding, invAbsDenom);
+    const double spanMinDx = static_cast<double>(minX) + 0.5 - spanClipper.origXd;
+    const double spanMaxDx = static_cast<double>(maxX) + 0.5 - spanClipper.origXd;
+    const double spanMaxAbsDx = std::max(std::abs(spanMinDx), std::abs(spanMaxDx));
+    const bool useSpanClip = (maxX - minX) >= 8;
     for (int y = firstY; y < endY; ++y)
     {
-        float py = static_cast<float>(y) + 0.5f;]=]
+        int rowMinX = minX;
+        int rowMaxX = maxX;
+        if (useSpanClip && !spanClipper.clipRow(y, minX, maxX, spanMinDx, spanMaxDx, spanMaxAbsDx,
+                                                static_cast<double>(kEdgeEpsilon), rowMinX, rowMaxX))
+            continue;
+        float py = static_cast<float>(y) + 0.5f;
+        for (int x = rowMinX; x <= rowMaxX; ++x)]=]
     "GS triangle row range")
 drakengard_replace_pinned(graphics_clut_measured
     "        }\n    }\n}\n\nvoid GSCpuBackend::DrawLine("
@@ -477,7 +606,8 @@ drakengard_replace_pinned(graphics_clut_measured
                                                            state.textureWidth, state.textureHeight);
         const auto writes = drakengard::computeGsDrawWrittenPages(batch);
         auto* workers = (simpleBlend || independentDepth) && coordinatesSafe() && !reads.intersects(writes) &&
-                           drakengard::gsSnapshotCache.allTexturePagesFlushed(this, reads)
+                           (drakengard::gsSnapshotCache.allTexturePagesFlushed(this, reads) ||
+                            (fogDepth && drakengard::gsP4FogPagesMatch(state, m_texturePageCache, m_vram)))
                             ? m_cpuRows.available() : nullptr;
         if (workers) {
             // Each row writes distinct color/depth words and all source pages stay
@@ -538,9 +668,11 @@ drakengard_replace_pinned(graphics_clut_measured
     "GS sprite fast indexed sample stq")
 drakengard_replace_pinned(graphics_clut_measured
     "        float u0f, v0f, u1f, v1f;"
-    [=[        if (!drakengard::gsFragmentProbe && drakengard::drawGsCt32DecalSprite(batch,
+    [=[        if (!drakengard::gsFragmentProbe && (drakengard::drawGsCt32DecalSprite(batch,
                 {unclippedX0, spanX, drawX0, drawX1}, {unclippedY0, spanY, drawY0, drawY1},
-                m_vram, m_texturePageCache)) return;
+                m_vram, m_texturePageCache) || drakengard::drawGsCt32GeneralSprite(batch,
+                {unclippedX0, spanX, drawX0, drawX1}, {unclippedY0, spanY, drawY0, drawY1},
+                m_vram, m_texturePageCache))) return;
 
         float u0f, v0f, u1f, v1f;]=]
     "GS CT32 sprite with exact horizontal texel centers")
@@ -563,6 +695,132 @@ drakengard_replace_pinned(graphics_clut_measured
 include("${CMAKE_CURRENT_LIST_DIR}/gs_p8_sprite.cmake")
 drakengard_prepare_p8_sprites(graphics_clut_measured)
 drakengard_fifo_backend(graphics_clut_measured)
+drakengard_replace_pinned(graphics_clut_measured
+    [=[    if (CanQueueCpuCommand() && m_drawFifo.submit(this,ExecuteCpuCommand,batch)) return;]=]
+    [=[    if (CanQueueCpuCommand()) {
+        thread_local bool hooksInstalled = false;
+        if (!hooksInstalled) {
+            hooksInstalled = true;
+            if (!drakengard::gsCpuFifoBatchHooks.enter.load(std::memory_order_acquire)) {
+                drakengard::gsCpuFifoBatchHooks.leave.store([](void*) {
+                    drakengard::gsSnapshotCache.unlockBatch();
+                }, std::memory_order_release);
+                drakengard::gsCpuFifoBatchHooks.enter.store([](void*) {
+                    drakengard::gsSnapshotCache.lockBatch();
+                }, std::memory_order_release);
+            }
+        }
+        if (m_drawFifo.submit(this,ExecuteCpuCommand,batch)) return;
+    }]=]
+    "batch the snapshot cache lock")
+drakengard_replace_pinned(graphics_clut_measured
+    [=[    const uint32_t bytesPerPixel = (frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S) ? 2u : 4u;
+    const uint32_t stride = fbw * 64u * bytesPerPixel;
+
+    for (uint32_t y = 0; y < height; ++y)
+    {]=]
+    [=[    const uint32_t bytesPerPixel = (frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S) ? 2u : 4u;
+    const uint32_t stride = fbw * 64u * bytesPerPixel;
+
+    if (useLocalMemoryLayout && (frame.psm == GS_PSM_CT32 || frame.psm == GS_PSM_CT24) &&
+        (sourceOriginX & 7u) == 0u && (sourceOriginY & 7u) == 0u &&
+        (width & 7u) == 0u && (height & 7u) == 0u && (basePtr & 31u) == 0u)
+    {
+        constexpr uint32_t kRowByteOffsets[8] = {0u, 8u, 64u, 72u, 128u, 136u, 192u, 200u};
+        const uint32_t basePage = basePtr >> 5u;
+        const uint32_t vramMask = static_cast<uint32_t>(GSMem::MEMORY_SIZE - 4u);
+        const size_t dstRowBytes = size_t(kHostFrameWidth) * 4u;
+        const bool forceOpaqueAlpha = !preserveAlpha || frame.psm == GS_PSM_CT24;
+        for (uint32_t y = 0u; y < height; y += 8u)
+        {
+            const uint32_t sy = sourceOriginY + y;
+            const uint32_t pageY = basePage + (sy >> 5u) * fbw;
+            const auto& blkRow = drakengard::kGsBlockTableC32[(sy >> 3u) & 3u];
+            uint8_t* rowDstBase = outPixels.data() + size_t(y) * dstRowBytes;
+            for (uint32_t x = 0u; x < width; x += 8u)
+            {
+                const uint32_t sx = sourceOriginX + x;
+                const uint32_t page = pageY + (sx >> 6u);
+                const uint32_t blockId = blkRow[(sx >> 3u) & 7u];
+                const uint32_t blockByteAddr = (((page << 11u) + (blockId << 6u)) << 2u) & vramMask;
+                const uint8_t* blkSrc = m_vram + blockByteAddr;
+                uint8_t* d = rowDstBase + size_t(x) * 4u;
+                for (unsigned ry = 0u; ry < 8u; ++ry)
+                {
+                    const uint8_t* s = blkSrc + kRowByteOffsets[ry];
+                    std::memcpy(d + 0,  s + 0,  8);
+                    std::memcpy(d + 8,  s + 16, 8);
+                    std::memcpy(d + 16, s + 32, 8);
+                    std::memcpy(d + 24, s + 48, 8);
+                    if (forceOpaqueAlpha) {
+                        d[3] = 255u; d[7] = 255u; d[11] = 255u; d[15] = 255u;
+                        d[19] = 255u; d[23] = 255u; d[27] = 255u; d[31] = 255u;
+                    }
+                    d += dstRowBytes;
+                }
+            }
+        }
+        return true;
+    }
+
+    for (uint32_t y = 0; y < height; ++y)
+    {]=]
+    "aligned CT32 and CT24 scanout")
+drakengard_replace_pinned(graphics_clut_measured
+    [=[        if (!drakengard::gsFragmentProbe && drakengard::drawGsP8PageSprite(batch,
+                {unclippedX0, spanX, drawX0, drawX1}, {unclippedY0, spanY, drawY0, drawY1},
+                fastClut, m_vram, m_texturePageCache, writePageTexel)) return;
+        for (int y = drawY0; y <= drawY1; ++y)]=]
+    [=[        if (!drakengard::gsFragmentProbe && drakengard::drawGsP8PageSprite(batch,
+                {unclippedX0, spanX, drawX0, drawX1}, {unclippedY0, spanY, drawY0, drawY1},
+                fastClut, m_vram, m_texturePageCache, writePageTexel)) return;
+        const bool fastMenuWrite = !drakengard::gsFragmentProbe &&
+            ctx.frame.psm == GS_PSM_CT32 && ctx.frame.fbmsk == 0u && (ctx.fba & 1u) == 0u &&
+            ctx.zbuf.zmask && ctx.test == (3u << 16) && !state.prim.fge && !state.pabe &&
+            (state.scanmsk & 3u) == 0u;
+        const bool menuAbe = state.prim.abe;
+        const bool menuClamp = (state.colclamp & 1u) != 0u;
+        const uint8_t mAsel = alphaMode & 3u, mBsel = (alphaMode >> 2u) & 3u;
+        const uint8_t mCsel = (alphaMode >> 4u) & 3u, mDsel = (alphaMode >> 6u) & 3u;
+        for (int y = drawY0; y <= drawY1; ++y)]=]
+    "GS menu sprite fast CT32 setup")
+drakengard_replace_pinned(graphics_clut_measured
+    [=[                const auto color = shadeSpriteTexel(x, y, texel);
+                WritePixel(state, x, y, z1, color.r, color.g, color.b, color.a, v1.fog);]=]
+    [=[                const auto color = shadeSpriteTexel(x, y, texel);
+                if (fastMenuWrite) {
+                    uint8_t* dst = m_vram + drakengard::fastAddressByteC32(frameBase, frameWidth, unsigned(x), unsigned(y));
+                    if (!menuAbe) {
+                        const uint32_t packed = uint32_t(color.r) | (uint32_t(color.g) << 8u) |
+                                                (uint32_t(color.b) << 16u) | (uint32_t(color.a) << 24u);
+                        std::memcpy(dst, &packed, sizeof(packed));
+                    } else if (alphaMode == 0x44u) {
+                        drakengard::blendGsCt32SourceAlpha(dst, color.r, color.g, color.b, color.a, menuClamp);
+                        dst[3] = color.a;
+                    } else {
+                        const int dr = dst[0], dg = dst[1], db = dst[2], da = dst[3];
+                        const int ar = mAsel == 0 ? int(color.r) : (mAsel == 1 ? dr : 0);
+                        const int ag = mAsel == 0 ? int(color.g) : (mAsel == 1 ? dg : 0);
+                        const int ab = mAsel == 0 ? int(color.b) : (mAsel == 1 ? db : 0);
+                        const int br = mBsel == 0 ? int(color.r) : (mBsel == 1 ? dr : 0);
+                        const int bg = mBsel == 0 ? int(color.g) : (mBsel == 1 ? dg : 0);
+                        const int bb = mBsel == 0 ? int(color.b) : (mBsel == 1 ? db : 0);
+                        const int c = mCsel == 0 ? int(color.a) : (mCsel == 1 ? da : int(alphaFix));
+                        const int xr = mDsel == 0 ? int(color.r) : (mDsel == 1 ? dr : 0);
+                        const int xg = mDsel == 0 ? int(color.g) : (mDsel == 1 ? dg : 0);
+                        const int xb = mDsel == 0 ? int(color.b) : (mDsel == 1 ? db : 0);
+                        const int or_ = (((ar - br) * c) >> 7) + xr;
+                        const int og_ = (((ag - bg) * c) >> 7) + xg;
+                        const int ob_ = (((ab - bb) * c) >> 7) + xb;
+                        dst[0] = menuClamp ? clampU8(or_) : static_cast<uint8_t>(or_ & 0xFF);
+                        dst[1] = menuClamp ? clampU8(og_) : static_cast<uint8_t>(og_ & 0xFF);
+                        dst[2] = menuClamp ? clampU8(ob_) : static_cast<uint8_t>(ob_ & 0xFF);
+                        dst[3] = color.a;
+                    }
+                } else {
+                    WritePixel(state, x, y, z1, color.r, color.g, color.b, color.a, v1.fog);
+                }]=]
+    "GS menu sprite fast CT32 write")
 file(CONFIGURE OUTPUT "${graphics_file}"
     CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"gs_bilinear.h\"\n#include \"gs_scanout.h\"\n#include \"gs_vblank_capture.h\"\n#include \"gs_cpu_fastpath.h\"\n#include \"gs_cpu_rows.h\"\n#include \"gs_gouraud_uv.h\"\n#include \"capture/gs_color_diagnostic.h\"\n${graphics_clut_measured}" @ONLY)
 set_source_files_properties("${graphics_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES
@@ -588,18 +846,33 @@ drakengard_replace_pinned(frontend_source
         if (cpu && m_privRegs) {
             auto request = buildPresentationRequestUnlocked();
             request.vsyncTick = *tick;
+            drakengard::gsPictureAtVBlank = drakengard::ownsGamePicture(this) && drakengard::gsFieldPicture.hasWideScanout();
             cpu->Present(request);
+            drakengard::gsPictureAtVBlank = false;
         }
         return;
     }
+    drakengard::GsPictureReadScope picture(m_stateMutex, drakengard::ownsGamePicture(this));
     GSPresentationRequest request{};]=]
     "GS producer VBlank capture")
 drakengard_replace_pinned(frontend_source
     "            frame = m_backend->Present(request);"
     [=[            auto completed = drakengard::gsFrameReplayCapture.vblankActive()
                 ? drakengard::gsFrameReplayCapture.takeVBlank(m_backend.get()) : std::nullopt;
-            if (completed) request = completed->request;
-            const drakengard::GsDisplayVBlankScope source(completed ? &*completed : nullptr);
+            if (completed) {
+                request = completed->request;
+                drakengard::gsPictureSourceWide = completed->wideFieldCopy && drakengard::ownsGamePicture(this);
+                drakengard::unlockGsPictureSnapshot();
+            }
+            auto& pending = drakengard::cpuScanout;
+            const bool useCpu = !completed && picture.lock.owns_lock() &&
+                pending.backend == m_backend.get() && pending.request.vsyncTick == request.vsyncTick;
+            if (useCpu) {
+                request = pending.request;
+                drakengard::gsPictureSourceWide = pending.wide;
+            }
+            const drakengard::GsDisplayVBlankScope source(completed ? &*completed : nullptr, useCpu);
+            if (auto* trace = drakengard::gsSelectingPicture) trace->begin(request, bool(completed) || useCpu);
             frame = m_backend->Present(request);]=]
     "GS CPU and HD presentation from the same completed VBlank")
 drakengard_replace_pinned(frontend_source
@@ -652,6 +925,31 @@ foreach(read_method IN ITEMS ConsumeLocalToHostBytes ReadVram)
         "GS ${read_method} timing")
 endforeach()
 drakengard_fifo_frontend(frontend_source)
+# The texture used by a blend is not a substitute for the blended output.
+drakengard_replace_pinned(frontend_source
+    "    request.hasPreferredSource = m_hasPreferredDisplaySource;"
+    "    request.hasPreferredSource = false;"
+    "present the actual display surface")
+drakengard_replace_pinned(frontend_source "        m_backend->Submit(batch);"
+    "        m_backend->Submit(batch);\n        if (drakengard::ownsGamePicture(this)) drakengard::observeGsFieldDraw(batch);"
+    "associate submitted field geometry with its actual framebuffer")
+drakengard_replace_pinned(frontend_source "            m_backend->BeginTransfer(command);"
+    "            m_backend->BeginTransfer(command);\n            if (drakengard::ownsGamePicture(this)) drakengard::gsFieldPicture.beginTransfer(command);"
+    "keep the submitted GS transfer and its pixel cursor for field scanout")
+drakengard_replace_pinned(frontend_source "    if (m_backend)\n        m_backend->UploadImage(data, sizeBytes);"
+    "    if (m_backend) {\n        m_backend->UploadImage(data, sizeBytes);\n        if (data && drakengard::ownsGamePicture(this)) drakengard::gsFieldPicture.upload(sizeBytes);\n    }"
+    "invalidate field picture on every image transfer segment")
+foreach(picture_reset IN ITEMS "    std::memset(m_ctx, 0, sizeof(m_ctx));" "    m_localMemoryStorage = vram;" "    m_backend = std::move(backend);")
+    drakengard_replace_pinned(frontend_source "${picture_reset}"
+        "    if (drakengard::ownsGamePicture(this)) { drakengard::gsFieldPicture.reset(); drakengard::cpuScanout.backend = nullptr; }\n${picture_reset}"
+        "invalidate picture and transfer cursor when GS storage resets")
+endforeach()
+foreach(picture_reset IN ITEMS "    return m_backend && m_backend->ClearFramebuffer("
+        "    if (m_backend)\n        m_backend->WriteVram(psm, base, bw, x, y, value);")
+    drakengard_replace_pinned(frontend_source "${picture_reset}"
+        "    if (drakengard::ownsGamePicture(this)) { drakengard::gsFieldPicture.clear(); drakengard::cpuScanout.backend = nullptr; }\n${picture_reset}"
+        "invalidate picture after replacement or explicit GS memory mutation")
+endforeach()
 file(CONFIGURE OUTPUT "${frontend_file}"
     CONTENT "#include \"gs_production_metrics.h\"\n#include \"gs_scanout.h\"\n#include \"gs_vblank_capture.h\"\n${frontend_source}" @ONLY)
 set_source_files_properties("${frontend_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES
@@ -692,6 +990,103 @@ drakengard_replace_pinned(vif_source
     "void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)\n{"
     "void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)\n{\n    const drakengard::NativePhaseTime timing(drakengard::vif1WallNanoseconds);"
     "VIF1 execution timing")
+drakengard_replace_pinned(vif_source
+    "                const uint8_t *srcBase = data + pos;\n                uint32_t srcIndex = 0u;\n                for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)"
+    [=[                const uint8_t *srcBase = data + pos;
+                bool fastUnpacked = false;
+                if (!maskEnable && (vif1_regs.mode & 3u) == 0u && cl >= wl)
+                {
+                    if (vl == 0u && vn == 3u)
+                    {
+                        if (cl == wl)
+                        {
+                            const uint32_t firstCount = std::min<uint32_t>(writeVectorCount, 1024u - vuAddr);
+                            std::memcpy(m_vu1Data + vuAddr * 16u, srcBase, firstCount * 16u);
+                            if (firstCount < writeVectorCount)
+                            {
+                                std::memcpy(m_vu1Data, srcBase + firstCount * 16u, (writeVectorCount - firstCount) * 16u);
+                            }
+                        }
+                        else
+                        {
+                            uint32_t destVec = vuAddr;
+                            uint32_t cyc = 0u;
+                            const uint32_t skipStep = cl - wl;
+                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                            {
+                                std::memcpy(m_vu1Data + destVec * 16u, srcBase + i * 16u, 16u);
+                                destVec = (destVec + 1u) & 0x3FFu;
+                                if (++cyc == wl) { cyc = 0u; destVec = (destVec + skipStep) & 0x3FFu; }
+                            }
+                        }
+                        fastUnpacked = true;
+                    }
+                    else if (vl == 0u && (vn == 2u || vn == 1u))
+                    {
+                        const uint32_t copyBytes = (vn == 2u) ? 12u : 8u;
+                        uint32_t destVec = vuAddr;
+                        uint32_t cyc = 0u;
+                        const uint32_t skipStep = cl - wl;
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                        {
+                            std::memcpy(m_vu1Data + destVec * 16u, srcBase + i * copyBytes, copyBytes);
+                            destVec = (destVec + 1u) & 0x3FFu;
+                            if (++cyc == wl) { cyc = 0u; destVec = (destVec + skipStep) & 0x3FFu; }
+                        }
+                        fastUnpacked = true;
+                    }
+                    else if (vl == 1u && (vn == 3u || vn == 1u))
+                    {
+                        const uint32_t comps = (vn == 3u) ? 4u : 2u;
+                        uint32_t destVec = vuAddr;
+                        uint32_t cyc = 0u;
+                        const uint32_t skipStep = cl - wl;
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                        {
+                            const uint8_t* sv = srcBase + i * (comps * 2u);
+                            uint32_t out[4];
+                            for (uint32_t c = 0u; c < comps; ++c)
+                            {
+                                uint16_t raw = 0u;
+                                std::memcpy(&raw, sv + c * 2u, 2u);
+                                out[c] = zeroExtend ? uint32_t(raw) : uint32_t(int32_t(int16_t(raw)));
+                            }
+                            std::memcpy(m_vu1Data + destVec * 16u, out, comps * 4u);
+                            destVec = (destVec + 1u) & 0x3FFu;
+                            if (++cyc == wl) { cyc = 0u; destVec = (destVec + skipStep) & 0x3FFu; }
+                        }
+                        fastUnpacked = true;
+                    }
+                    else if (vl == 2u && vn == 3u)
+                    {
+                        uint32_t destVec = vuAddr;
+                        uint32_t cyc = 0u;
+                        const uint32_t skipStep = cl - wl;
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                        {
+                            const uint8_t* sv = srcBase + i * 4u;
+                            uint32_t out[4];
+                            if (zeroExtend)
+                            {
+                                out[0] = sv[0]; out[1] = sv[1]; out[2] = sv[2]; out[3] = sv[3];
+                            }
+                            else
+                            {
+                                out[0] = uint32_t(int32_t(int8_t(sv[0])));
+                                out[1] = uint32_t(int32_t(int8_t(sv[1])));
+                                out[2] = uint32_t(int32_t(int8_t(sv[2])));
+                                out[3] = uint32_t(int32_t(int8_t(sv[3])));
+                            }
+                            std::memcpy(m_vu1Data + destVec * 16u, out, 16u);
+                            destVec = (destVec + 1u) & 0x3FFu;
+                            if (++cyc == wl) { cyc = 0u; destVec = (destVec + skipStep) & 0x3FFu; }
+                        }
+                        fastUnpacked = true;
+                    }
+                }
+                uint32_t srcIndex = 0u;
+                for (uint32_t writeIndex = 0; !fastUnpacked && writeIndex < writeVectorCount; ++writeIndex)]=]
+    "VIF1 UNPACK fast paths for V4/V3/V2-32, V4/V2-16, V4-8")
 set(vif_file "${CMAKE_BINARY_DIR}/private_observed_Vif1.cpp")
 file(CONFIGURE OUTPUT "${vif_file}" CONTENT "#include \"vif0_unpack.h\"\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"native_phase_time.h\"\n${vif_source}" @ONLY)
 set_source_files_properties("${vif_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES

@@ -6,10 +6,12 @@
 #include <functional>
 #include <array>
 #include "../iop_probe/dualshock2.h"
+#include "verify_input.h"
 
 namespace drakengard {
 struct IopBootInputs {
-    std::string bundle, bundleHash, hardware, hardwareHash, rom, romHash, mecha, mechaHash, iso;
+    std::string bundle, bundleHash, hardware, hardwareHash, rom, romHash, mecha, mechaHash;
+    DiscInput iso;
 };
 class IopBoot {
 public:

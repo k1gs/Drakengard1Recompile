@@ -8,6 +8,7 @@
 #include "owned_exceptions.h"
 #include "cdvd_device.h"
 #include "iop_timers.h"
+#include "../runner/dma_trace.h"
 #include "read_only_rom.h"
 #include "sif_registers.h"
 #include "sif0_sender.h"
@@ -75,13 +76,17 @@ public:
         std::optional<SpuRamWritePort::Access> ramAccess;
     };
     IopDataBus(Memory& memory, const IopDevices& devices) : memory(memory), devices(devices) {}
-    Effects prepare(const Cpu& cpu, uint32_t instruction, uint32_t steps) {
+    static bool accessesData(uint32_t instruction) {
+        const uint32_t opcode = instruction >> 26;
+        return (opcode >= 0x20 && opcode <= 0x26) || (opcode >= 0x28 && opcode <= 0x2b) || opcode == 0x2e;
+    }
+    Effects prepare(const Cpu& cpu, uint32_t instruction, uint64_t steps) {
         using ps2x::iop::detail::IopMemory;
         const auto& [hardware, cache, interrupts, dma, exceptions, cdvd, timers, rom, sif, sif0, pio, sio2, ramCode, cdvdDma, spdif, volumes, spuControl, voices, reverb, spuRam] = devices;
         const uint32_t opcode = instruction >> 26;
         Effects effects;
         auto& [interruptRead, dmaWrite, dmaPrevious, dmaValue, sifWrite, romRestore, sif0Start, pioWrite, cpuControl, sio2Write, bootEndRise, spdifWrite, volumeAccess, controlAccess, voiceAccess, reverbAccess, ramAccess] = effects;
-        if ((opcode >= 0x20 && opcode <= 0x26) || (opcode >= 0x28 && opcode <= 0x2b) || opcode == 0x2e) {
+        if (accessesData(instruction)) {
             const uint32_t address = cpu.gpr[(instruction >> 21) & 31] +
                 static_cast<uint32_t>(static_cast<int16_t>(instruction));
             const auto target = IopMemory::physicalAddress(address);
@@ -91,6 +96,10 @@ public:
                 if (!cache) throw std::runtime_error("Cache isolation requires explicit coherent-cache mode");
                 cache->isolatedAccess(memory, address, opcode, cpu.gpr[(instruction >> 16) & 31]);
             }
+            // RAM needs no device staging. The core still retires the access
+            // and complete() still advances devices on every instruction.
+            if (target <= IopMemory::RamSize - width) return effects;
+
             const bool cdvdAccess = cdvd && target >= 0x1f402000 && target < 0x1f402100 &&
                 (opcode == 0x20 || opcode == 0x24 || opcode == 0x28);
             const bool timerWrite = opcode == 0x29 || opcode == 0x2b;
@@ -115,16 +124,18 @@ public:
             if (dma && opcode == 0x2b && dma->channelRegister(target) && (target & 15) == 8 &&
                 (cpu.gpr[(instruction >> 16) & 31] & 0x01000000)) {
                 const auto base = target & ~15u;
-                std::cerr << "[strict-iop-dma-start] pc=0x" << std::hex << cpu.pc << " register=0x" << target
-                          << " chcr=0x" << cpu.gpr[(instruction >> 16) & 31] << " madr=0x" << memory.read32(base)
-                          << " bcr=0x" << memory.read32(base + 4) << std::dec << " steps=" << steps << '\n';
-                if (base == 0x1f801520) {
-                    const auto tadr = memory.read32(base + 12);
-                    std::cerr << "[strict-sif0-source] tadr=0x" << std::hex << tadr;
-                    if (!(tadr & 3) && tadr < IopMemory::RamSize && IopMemory::RamSize - tadr >= 16)
-                        for (unsigned n = 0; n < 4; ++n)
-                            std::cerr << " tag" << n << "=0x" << memory.read32(tadr + n * 4);
-                    std::cerr << std::dec << '\n';
+                if (drakengard::dmaTraceEnabled()) {
+                    std::cerr << "[strict-iop-dma-start] pc=0x" << std::hex << cpu.pc << " register=0x" << target
+                              << " chcr=0x" << cpu.gpr[(instruction >> 16) & 31] << " madr=0x" << memory.read32(base)
+                              << " bcr=0x" << memory.read32(base + 4) << std::dec << " steps=" << steps << '\n';
+                    if (base == 0x1f801520) {
+                        const auto tadr = memory.read32(base + 12);
+                        std::cerr << "[strict-sif0-source] tadr=0x" << std::hex << tadr;
+                        if (!(tadr & 3) && tadr < IopMemory::RamSize && IopMemory::RamSize - tadr >= 16)
+                            for (unsigned n = 0; n < 4; ++n)
+                                std::cerr << " tag" << n << "=0x" << memory.read32(tadr + n * 4);
+                        std::cerr << std::dec << '\n';
+                    }
                 }
                 if (SpuDmaWrite::channel(target) && spuControl) {
                     const unsigned core=target==0x1f801508;
@@ -157,8 +168,7 @@ public:
                     }
                 }
             }
-            if ((target >= IopMemory::RamSize || width > IopMemory::RamSize - target) &&
-                !(hardware && hardware->allows(target, opcode, cpu.gpr[(instruction >> 16) & 31])) &&
+            if (!(hardware && hardware->allows(target, opcode, cpu.gpr[(instruction >> 16) & 31])) &&
                 !(cache && cache->allows(address, opcode, cpu.gpr[(instruction >> 16) & 31])) &&
                 !(interrupts && interrupts->allows(target, opcode, cpu.gpr[(instruction >> 16) & 31])) &&
                 !(dma && dma->allows(target, opcode, cpu.gpr[(instruction >> 16) & 31], &memory)) &&
@@ -242,6 +252,54 @@ public:
         if (!cpu.exception && sif0Start) sif0->start(memory);
         if (!cpu.exception && pioWrite) pio->afterWrite(memory, pioWrite->opcode, pioWrite->value, pioWrite->pc);
         if (!cpu.exception && sio2Write) sio2->afterWrite(memory,sio2Write);
+        advanceDevices();
+    }
+    uint32_t maxQuietIdleCycles(uint32_t limit) const noexcept {
+        if (!limit) return 0u;
+        const auto& [hardware, cache, interrupts, dma, exceptions, cdvd, timers, rom, sif, sif0, pio, sio2, ramCode, cdvdDma, spdif, volumes, spuControl, voices, reverb, spuRam] = devices;
+        if (sio2 && sio2->hasInterruptEdge()) return 0u;
+        if (cdvd && cdvd->hasInterruptEdge()) return 0u;
+        if (cdvdDma && cdvd && ((memory.read32(0x1f8010b8) & 0x01000000u) || cdvd->pendingBytes())) return 0u;
+        if (dma && dma->anyQuietSkipBlocker(memory)) return 0u;
+        uint32_t allowed = limit;
+        if (timers) {
+            allowed = std::min(allowed, timers->quietCycles());
+            if (!allowed) return 0u;
+            if (voices && dma && dma->anyAdmaActive()) {
+                const uint32_t untilSample = voices->cyclesUntilNextSample(timers->cycles());
+                if (untilSample <= 1u) return 0u;
+                allowed = std::min(allowed, untilSample - 1u);
+            }
+        } else if (voices) {
+            return 0u;
+        }
+        return allowed;
+    }
+    void advanceDevicesQuiet(uint32_t cycles) {
+        if (!cycles) return;
+        const auto& [hardware, cache, interrupts, dma, exceptions, cdvd, timers, rom, sif, sif0, pio, sio2, ramCode, cdvdDma, spdif, volumes, spuControl, voices, reverb, spuRam] = devices;
+        if (timers) memory.setInterruptStatus(memory.interruptStatus() | timers->advance(cycles));
+        advanceSpuSamples();
+    }
+    // Both cores consume their input rings on every sample boundary, including
+    // idle CPU batches between transfers. Keep one clock for DMA and mixing.
+    void advanceSpuSamples() {
+        const auto& [hardware, cache, interrupts, dma, exceptions, cdvd, timers, rom, sif, sif0, pio, sio2, ramCode, cdvdDma, spdif, volumes, spuControl, voices, reverb, spuRam] = devices;
+        if (voices && (!timers || voices->needsSampleAdvance(timers->cycles()))) {
+            if (timers) voices->advanceTo(timers->cycles(),reverb,
+                [&](unsigned core,uint64_t sample) {
+                    auto pcm=dma?dma->readSpuInput(memory,core,sample):std::array<int32_t,2>{};
+                    if (volumes) for (unsigned side=0;side<2;++side)
+                        pcm[side]=(pcm[side]*volumes->gain(core,6+side))>>15;
+                    else if (pcm[0] || pcm[1])
+                        throw std::runtime_error("SPU input PCM requires actual input-volume owner");
+                    return pcm;
+                });
+            if (reverb) reverb->advanceSilentInputs(voices->sampleCount());
+        }
+    }
+    void advanceDevices() {
+        const auto& [hardware, cache, interrupts, dma, exceptions, cdvd, timers, rom, sif, sif0, pio, sio2, ramCode, cdvdDma, spdif, volumes, spuControl, voices, reverb, spuRam] = devices;
         if (sio2 && sio2->takeInterruptEdge()) memory.setInterruptStatus(memory.interruptStatus()|(1u<<17));
         if (cdvdDma && cdvd) cdvdDma->pump(memory, *cdvd);
         if (cdvd && cdvd->takeInterruptEdge()) memory.setInterruptStatus(memory.interruptStatus() | 4u);
@@ -249,16 +307,7 @@ public:
         // DMA admission/refill follows TimeUpdate: tick the input consumer before
         // admitting a new producer, so a boundary start cannot overwrite its first block.
         if (dma) dma->pumpSio2(memory);
-        if (voices && timers) voices->advanceTo(timers->cycles(),reverb,
-            [&](unsigned core,uint64_t sample) {
-                auto pcm=dma?dma->readSpuInput(memory,core,sample):std::array<int32_t,2>{};
-                if (volumes) for (unsigned side=0;side<2;++side)
-                    pcm[side]=(pcm[side]*volumes->gain(core,6+side))>>15;
-                else if (pcm[0] || pcm[1])
-                    throw std::runtime_error("SPU input PCM requires actual input-volume owner");
-                return pcm;
-            });
-        if (reverb && voices) reverb->advanceSilentInputs(voices->sampleCount());
+        advanceSpuSamples();
         if (dma) dma->pumpSpu(memory);
     }
 };

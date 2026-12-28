@@ -123,7 +123,9 @@ class EeIpu {
                 // Normal VLC sign is applied after magnitude truncation. Escape
                 // levels use the IPU signed arithmetic shift, including negatives.
                 const int quantized=ac.escape?(product>=0?product/16:-((-product+15)/16)):product/16;
-                coefficients[ipuZigzag(next)]=static_cast<int16_t>(std::clamp(quantized,-2048,2047));
+                // AS changes placement, not the SETIQ scan-sequence matrix slot.
+                const unsigned destination=(configuration&0x00100000u)?ipuAlternateScan(next):ipuZigzag(next);
+                coefficients[destination]=static_cast<int16_t>(std::clamp(quantized,-2048,2047));
                 coefficientIndex=next; advance(consumed); continue;
             }
             if (blockStage==BlockStage::Output) {
@@ -275,8 +277,8 @@ public:
             throw std::runtime_error("Unsupported IPU VDEC table: value="+std::to_string(value)+
                                      " CTRL="+std::to_string(read(Control))+
                                      " PCT="+std::to_string((configuration>>24)&7u));
-        if (opcode==2 && (!(value&0x08000000u) || (configuration&0x00900000u) || !(configuration&0x00200000u)))
-            throw std::runtime_error("Unsupported BDEC mode (requires MPEG2 intra, IVF1, normal scan): value="+
+        if (opcode==2 && (!(value&0x08000000u) || (configuration&0x00800000u) || !(configuration&0x00200000u)))
+            throw std::runtime_error("Unsupported BDEC mode (requires MPEG2 intra, IVF1): value="+
                                      std::to_string(value)+" CTRL="+std::to_string(read(Control))+
                                      " PCT="+std::to_string((configuration>>24)&7u));
         if (opcode==7 && (value&0x08000000u))

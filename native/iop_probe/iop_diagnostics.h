@@ -33,7 +33,7 @@ using ps2x::iop::detail::IopCpuState;
 }
 
 [[noreturn]] inline void stoppedCpu(const IopMemory& memory, const IopCpuState& cpu,
-    uint32_t steps, uint32_t previous, uint32_t instruction) {
+    uint64_t steps, uint32_t previous, uint32_t instruction) {
     std::cerr << "[bootstrap-cpu-blocker] steps=" << steps << " pc=0x" << std::hex << previous
               << " instruction=0x" << instruction << " cause=0x" << cpu.cop0[13]
               << " badvaddr=0x" << cpu.cop0[8] << " target=0x" << cpu.pc

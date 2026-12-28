@@ -1,19 +1,54 @@
 # Included by overlay.cmake inside drakengard_configure_runner.
 # Add a separate exact-address kernel table instead of expanding the dense
 # application table across the unused 2GB guest virtual-address interval.
-file(READ "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/ps2_runtime.cpp" runtime_original)
-string(REPLACE "return generatedFunctionTableSlot(address, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr;"
-    "return lookupFirmwareFunction(address) != nullptr || lookupKernelFunction(address) != nullptr || (generatedFunctionTableSlot(address, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr);"
-    runtime_guarded "${runtime_original}")
-if(runtime_guarded STREQUAL runtime_original)
-    message(FATAL_ERROR "Pinned hasFunction contract changed")
-endif()
-string(REPLACE "pushDispatchPc(address);"
-    "pushDispatchPc(address);\n    if (auto firmware = lookupFirmwareFunction(address)) return firmware;\n    if (auto kernel = lookupKernelFunction(address)) return kernel;"
-    runtime_extended "${runtime_guarded}")
-if(runtime_extended STREQUAL runtime_guarded)
-    message(FATAL_ERROR "Pinned lookupFunction contract changed")
-endif()
+file(READ "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/ps2_runtime.cpp" runtime_extended)
+include("${CMAKE_CURRENT_LIST_DIR}/pinned_patch.cmake")
+drakengard_replace_pinned(runtime_extended
+    [=[bool PS2Runtime::hasFunction(uint32_t address) const
+{
+    uint32_t slot = 0u;
+    return generatedFunctionTableSlot(address, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr;
+}]=]
+    [=[namespace
+{
+    PS2Runtime::RecompiledFunction findExactFunction(uint32_t address)
+    {
+        uint32_t slot = 0u;
+        if (generatedFunctionTableSlot(address, slot)) {
+            if (auto fn = g_ps2RecompiledFunctionTable[slot]) return fn;
+        }
+        if (auto firmware = lookupFirmwareFunction(address)) return firmware;
+        if (auto kernel = lookupKernelFunction(address)) return kernel;
+        return nullptr;
+    }
+}
+
+bool PS2Runtime::hasFunction(uint32_t address) const
+{
+    return findExactFunction(address) != nullptr;
+}
+
+PS2Runtime::RecompiledFunction drakengard::lookupEeDispatch(uint32_t address)
+{
+    const auto function = findExactFunction(address);
+    if (function) pushDispatchPc(address);
+    return function;
+}]=] "exact guest dispatch table lookup")
+drakengard_replace_pinned(runtime_extended
+    [=[    pushDispatchPc(address);
+
+    uint32_t slot = 0u;
+    if (generatedFunctionTableSlot(address, slot))
+    {
+        RecompiledFunction fn = g_ps2RecompiledFunctionTable[slot];
+        if (fn != nullptr)
+        {
+            return fn;
+        }
+    }]=]
+    [=[    pushDispatchPc(address);
+    if (const auto function = findExactFunction(address)) return function;]=]
+    "runtime lookup with missing-function diagnostics")
 string(REPLACE "m_iopSubsystem->onSifTransfer(transfer);"
     "diagnoseSifTransfer(rdram, transfer);\n    if (transfer.phase == ps2x::iop::SifTransferPhase::BeforeCopy) drakengard::processSifTransfer(this, rdram, transfer);\n    m_iopSubsystem->onSifTransfer(transfer);\n    if (transfer.phase != ps2x::iop::SifTransferPhase::BeforeCopy) drakengard::processSifTransfer(this, rdram, transfer);"
     runtime_traced "${runtime_extended}")
@@ -53,7 +88,15 @@ if(runtime_presentation_metric STREQUAL runtime_tick_metric)
     message(FATAL_ERROR "Pinned valid GS readback metric point changed")
 endif()
 set(runtime_file "${CMAKE_BINARY_DIR}/private_extended_Runtime.cpp")
-include("${CMAKE_CURRENT_LIST_DIR}/pinned_patch.cmake")
+drakengard_replace_pinned(runtime_presentation_metric
+    "        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);"
+    [=[        if (s_hasUploadedFrame) {
+            outWidth = s_lastWidth;
+            outHeight = s_lastHeight;
+            return;
+        }
+        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLACK);]=]
+    "keep the last upload when no display is configured")
 drakengard_replace_pinned(runtime_presentation_metric
     "static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)"
     "static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight, drakengard::GsLivePresenter& livePresenter)"
@@ -63,8 +106,8 @@ drakengard_replace_pinned(runtime_presentation_metric
     "        livePresenter.beforeLatch();\n        replayExport.arm(currentTick);\n        drakengard::gsLatchedHostTick = currentTick;\n        {\n            const drakengard::NativePhaseTime timing(drakengard::latchWallNanoseconds);\n            rt->gs().latchHostPresentationFrame();\n        }\n        replayExport.finish();\n        livePresenter.afterLatch();"
     "host GS frame replay export boundary")
 drakengard_replace_pinned(runtime_presentation_metric
-    "        s_lastPresentationTick = currentTick;"
-    "        s_lastPresentationTick = drakengard::gsLatchedHostTick;"
+    "        s_lastPresentationTick = currentTick;\n        s_hasLatchedInitialFrame = true;"
+    "        s_lastPresentationTick = drakengard::gsLatchedHostTick;\n        s_hasLatchedInitialFrame = true;\n        if (livePresenter.gpuPrimaryPresenting() && s_hasUploadedFrame)\n        {\n            outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;\n            outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;\n            return;\n        }"
     "remember the exact GS interval consumed by the window")
 drakengard_replace_pinned(runtime_presentation_metric
     "    drakengard::observeGsUiTick(currentTick);"
@@ -126,7 +169,7 @@ drakengard_replace_pinned(runtime_presentation_metric
             dstWidth,
             dstHeight};
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);]=]
-    "        const auto screenWidth = static_cast<float>(GetScreenWidth());\n        const auto screenHeight = static_cast<float>(GetScreenHeight());\n        if (!livePresenter.draw(screenWidth, screenHeight))\n            framePresenter.draw(presentWidth, presentHeight, screenWidth, screenHeight);"
+    "        const auto screenWidth = static_cast<float>(GetScreenWidth());\n        const auto screenHeight = static_cast<float>(GetScreenHeight());\n        if (!livePresenter.draw(screenWidth, screenHeight))\n            framePresenter.draw(presentWidth, presentHeight, screenWidth, screenHeight, livePresenter.cpuPictureAspect());\n        livePresenter.drawDebugOverlay(screenWidth, screenHeight, presentWidth, presentHeight);"
     "host frame draw")
 drakengard_replace_pinned(runtime_presentation_metric
     "        uint32_t presentWidth = FB_WIDTH;"
@@ -136,10 +179,63 @@ drakengard_replace_pinned(runtime_presentation_metric
     "    UnloadTexture(frameTex);\n    CloseWindow();"
     "    livePresenter.release();\n    framePresenter.release();\n    UnloadTexture(frameTex);\n    CloseWindow();"
     "host frame cleanup")
+drakengard_replace_pinned(runtime_presentation_metric
+    [=[    if (!hasFunction(targetPc))
+    {
+        reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
+
+        const MissingFunctionPolicy policy = missingFunctionPolicy();
+
+        if (policy == MissingFunctionPolicy::SkipCallDebug && isCall)
+        {
+            ctx->pc = fallthroughPc;
+            return true;
+        }
+
+        if (policy == MissingFunctionPolicy::ContinueToTarget)
+        {
+            ctx->pc = targetPc;
+            // if you need the app to keep open to open debug pannel change this to false
+            return false;
+        }
+
+        return false;
+    }
+
+    RecompiledFunction targetFn = lookupFunction(targetPc);]=]
+    [=[    RecompiledFunction targetFn = findExactFunction(targetPc);
+    if (!targetFn)
+    {
+        reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
+
+        const MissingFunctionPolicy policy = missingFunctionPolicy();
+
+        if (policy == MissingFunctionPolicy::SkipCallDebug && isCall)
+        {
+            ctx->pc = fallthroughPc;
+            return true;
+        }
+
+        if (policy == MissingFunctionPolicy::ContinueToTarget)
+        {
+            ctx->pc = targetPc;
+            // if you need the app to keep open to open debug pannel change this to false
+            return false;
+        }
+
+        return false;
+    }
+
+    pushDispatchPc(targetPc);]=]
+    "single-lookup guest branch dispatch")
+drakengard_replace_pinned(runtime_presentation_metric
+    "    ctx->pc = targetPc;\n    const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);"
+    "    ctx->pc = targetPc;\n    const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);\n\n    if (sourcePc == 0x27F1B8u && targetPc == 0x1215F4u && m_eeScheduler &&\n        drakengard::isDrakengardVBlankSpinWait(rdram, *ctx))\n    {\n        ctx->pc = 0x27F1B8u;\n        return false;\n    }"
+    "yield EE idle VBlank spin-wait to scheduler")
 include("${CMAKE_CURRENT_LIST_DIR}/gs_cpu_fifo.cmake")
 drakengard_fifo_runtime(runtime_presentation_metric)
 file(CONFIGURE OUTPUT "${runtime_file}"
-    CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"gs_live_presenter.h\"\n#include \"capture/gs_frame_replay_export.h\"\n#include <exception>\n#include \"game_thread_guard.h\"\n#include \"kernel_functions.h\"\n#include \"firmware_functions.h\"\n#include \"strict_device_error.h\"\n#include \"sif_diagnostic.h\"\n#include \"sif_transport.h\"\n#include \"ee_transfer_diagnostic.h\"\n${runtime_presentation_metric}" @ONLY)
+    CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"gs_live_presenter.h\"\n#include \"capture/gs_frame_replay_export.h\"\n#include <exception>\n#include \"game_thread_guard.h\"\n#include \"kernel_functions.h\"\n#include \"firmware_functions.h\"\n#include \"strict_device_error.h\"\n#include \"sif_diagnostic.h\"\n#include \"sif_transport.h\"\n#include \"ee_dispatch_lookup.h\"\n#include \"ee_transfer_diagnostic.h\"\n#include \"ee_idle_vblank.h\"\n${runtime_presentation_metric}" @ONLY)
 set_source_files_properties("${runtime_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib")
 get_target_property(runtime_sources ps2_runtime SOURCES)

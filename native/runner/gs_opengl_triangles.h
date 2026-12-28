@@ -4,6 +4,7 @@
 #include "rlgl.h"
 #include "external/glad.h"
 #include "gs_frame_replay.h"
+#include "gs_scanout.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -28,6 +29,8 @@ struct GsOpenGlTriangle {
     Texture2D texture{};
     Texture2D colorSource{};
     uint32_t colorSourcePage{};
+    uint8_t textureMinAlpha = 0;
+    uint8_t textureMaxAlpha = 255;
 };
 
 struct GsOpenGlProfile {
@@ -72,6 +75,32 @@ public:
         colorSourceLayoutLocation = GetShaderLocation(shader, "colorSourceLayout");
         fogFactorsLocation = GetShaderLocation(shader, "fogFactors");
         fogColorLocation = GetShaderLocation(shader, "fogColor");
+
+        const Shader compiledBatch = LoadShaderFromMemory(BatchVertexShader, BatchFragmentShader);
+        if (!compiledBatch.id || compiledBatch.id == rlGetShaderIdDefault()) {
+            UnloadShader(shader);
+            throw std::runtime_error("GS batched triangle shader did not link");
+        }
+        batchShader = compiledBatch;
+        batchOutputLocation = glGetUniformLocation(batchShader.id, "outputGrid");
+        batchOutputWidthLocation = glGetUniformLocation(batchShader.id, "outputWidth");
+        glUseProgram(batchShader.id);
+        if (const GLint loc = glGetUniformLocation(batchShader.id, "gsTexture"); loc >= 0) glUniform1i(loc, 0);
+        if (const GLint loc = glGetUniformLocation(batchShader.id, "gsColorSource"); loc >= 0) glUniform1i(loc, 1);
+        if (const GLint loc = glGetUniformLocation(batchShader.id, "gsDestination"); loc >= 0) glUniform1i(loc, 2);
+        if (const GLint loc = glGetUniformLocation(batchShader.id, "gsPrimData"); loc >= 0) glUniform1i(loc, 3);
+        glUseProgram(0);
+        glGenVertexArrays(1, &batchVao);
+        glGenBuffers(1, &batchTboBuffer);
+        glGenTextures(1, &batchTboTexture);
+        if (!batchVao || !batchTboBuffer || !batchTboTexture) {
+            if (batchTboTexture) glDeleteTextures(1, &batchTboTexture);
+            if (batchTboBuffer) glDeleteBuffers(1, &batchTboBuffer);
+            if (batchVao) glDeleteVertexArrays(1, &batchVao);
+            UnloadShader(batchShader);
+            UnloadShader(shader);
+            throw std::runtime_error("Could not allocate GS batched OpenGL buffers");
+        }
     }
 
     GsOpenGlTriangles(const GsOpenGlTriangles&) = delete;
@@ -81,12 +110,16 @@ public:
         for (auto& tex : seedPool) destroyRgbaTexture(tex);
         for (auto& tex : destinationPool) destroyRgbaTexture(tex);
         for (auto& rt : targetPool) if (rt.id) UnloadRenderTexture(rt);
+        if (batchTboTexture) glDeleteTextures(1, &batchTboTexture);
+        if (batchTboBuffer) glDeleteBuffers(1, &batchTboBuffer);
+        if (batchVao) glDeleteVertexArrays(1, &batchVao);
+        UnloadShader(batchShader);
         UnloadShader(shader);
     }
 
     // Returns the number of full-width sprite Z inputs submitted to Z16 targets on this frame.
     std::size_t renderFrame(RenderTexture2D target, int scale, const GsReplayFrame& frame, bool diagnostics = true,
-                            GsOpenGlProfile* profile = nullptr) const {
+                            GsOpenGlProfile* profile = nullptr, bool nativeWide = false) const {
         using Clock = std::chrono::steady_clock;
         const auto ms = [](Clock::time_point a, Clock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
@@ -95,8 +128,16 @@ public:
         const auto tPlan0 = Clock::now();
         const auto plan = planGsReplay(frame, scale);
         if (profile) profile->planMs += ms(tPlan0, Clock::now());
-        if (scale < 1 || scale > 4 || !target.id || target.texture.format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 ||
-            target.texture.width != int(frame.scanout.width * scale) || target.texture.height != int(frame.scanout.readHeight * scale))
+        const int widthOut = int(frame.scanout.width) * scale;
+        const int heightOut = nativeWide ? widthOut * 9 / 16 : int(frame.scanout.readHeight) * scale;
+        const int rowStep = int(hostScanoutRowStep(frame.scanout.smode2));
+        if (nativeWide && (!frame.scanout.displayHeight || widthOut % 16 ||
+            gsScanoutReadHeight(frame.scanout.displayHeight, frame.scanout.smode2) != frame.scanout.readHeight))
+            throw std::invalid_argument("Invalid widescreen scanout geometry");
+        const auto grid = nativeWide ? GsRasterGrid(scale, heightOut * rowStep, int(frame.scanout.displayHeight))
+                                     : GsRasterGrid(scale);
+        if (grid.yNumerator < grid.yDenominator || !target.id || target.texture.format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 ||
+            target.texture.width != widthOut || target.texture.height != heightOut)
             throw std::invalid_argument("GS replay output does not match scanout");
         struct Targets {
             const GsOpenGlTriangles* owner{};
@@ -119,7 +160,7 @@ public:
                 targets.items.emplace_back();
                 continue;
             }
-            const auto item = acquireTarget(int(surface.width() * scale), int(surface.height * scale));
+            const auto item = acquireTarget(int(surface.width() * scale), grid.edge(surface.height));
             targets.items.push_back(item);
         }
         if (profile) profile->targetAllocMs += ms(tAlloc0, Clock::now());
@@ -128,19 +169,42 @@ public:
             const GsOpenGlTriangles* owner{};
             ~CacheTrim() { if (owner) owner->trimSnapshotCache(); }
         } cacheTrim{this};
-        std::vector<GsOpenGlTriangle> gpuDraws;
-        gpuDraws.reserve(frame.draws.size());
-        std::vector<std::size_t> gpuOffsets;
-        gpuOffsets.reserve(frame.draws.size() + 1);
+        gpuDrawsScratch.clear();
+        gpuDrawsScratch.reserve(frame.draws.size());
+        gpuOffsetsScratch.clear();
+        gpuOffsetsScratch.reserve(frame.draws.size() + 1);
+        auto& gpuDraws = gpuDrawsScratch;
+        auto& gpuOffsets = gpuOffsetsScratch;
         const uint64_t frameBatchTick = glCacheTick + 1;
         std::size_t uploadedCount = 0;
         const auto tTex0 = Clock::now();
+        const std::vector<uint8_t>* mruSnapPtr = nullptr;
+        GsSnapshotEncoding mruSnapEnc = GsSnapshotEncoding::Rgba;
+        int mruSnapW = 0, mruSnapH = 0;
+        SnapshotTextureInfo mruSnapInfo{};
         for (std::size_t i = 0; i < frame.draws.size(); ++i) {
             gpuOffsets.push_back(gpuDraws.size());
             if (!plan.passes[i].clipped && !plan.surfaces[plan.passes[i].target].sampledFromCpu) {
                 const auto& snapshot = frame.draws[i];
                 auto& out = gpuDraws.emplace_back(GsOpenGlTriangle{snapshot.batch, {}});
-                out.texture = acquireSnapshotTexture(snapshot, frameBatchTick, uploadedCount);
+                SnapshotTextureInfo texInfo{};
+                const auto& st = snapshot.batch.state;
+                if (st.prim.tme && snapshot.rgba && snapshot.rgba.get() == mruSnapPtr &&
+                    snapshot.encoding == mruSnapEnc && st.textureWidth == mruSnapW && st.textureHeight == mruSnapH) {
+                    texInfo = mruSnapInfo;
+                } else {
+                    texInfo = acquireSnapshotTexture(snapshot, frameBatchTick, uploadedCount);
+                    if (st.prim.tme && snapshot.rgba) {
+                        mruSnapPtr = snapshot.rgba.get();
+                        mruSnapEnc = snapshot.encoding;
+                        mruSnapW = st.textureWidth;
+                        mruSnapH = st.textureHeight;
+                        mruSnapInfo = texInfo;
+                    }
+                }
+                out.texture = texInfo.texture;
+                out.textureMinAlpha = texInfo.minAlpha;
+                out.textureMaxAlpha = texInfo.maxAlpha;
                 wideZ16Sprites += usesWideSpriteZ(snapshot.batch);
                 const auto type = snapshot.batch.state.prim.type;
                 if (diagnostics)
@@ -165,6 +229,10 @@ public:
         }
         std::vector<bool> initialized(plan.surfaces.size());
         std::size_t nextUpload = 0;
+        const auto advanceRelevantUpload = [&] {
+            while (nextUpload < frame.colorUploads.size() && !plan.uploadTargets[nextUpload]) ++nextUpload;
+        };
+        advanceRelevantUpload();
         for (std::size_t begin = 0;;) {
             while (nextUpload < frame.colorUploads.size() && frame.colorUploads[nextUpload].beforeDraw == begin) {
                 if (const auto index = plan.uploadTargets[nextUpload]) {
@@ -172,14 +240,15 @@ public:
                         const auto tSeed0 = Clock::now();
                         const auto seed = makeGsReplaySeed(frame.initialVramBytes(), plan.surfaces[*index]);
                         if (profile) profile->seedMs += ms(tSeed0, Clock::now());
-                        render(targets.items[*index], scale, {}, BLANK, &seed, false, profile);
+                        render(targets.items[*index], grid, {}, BLANK, &seed, false, profile);
                         initialized[*index] = true;
                     }
                     const auto tUp0 = Clock::now();
-                    applyColorUpload(targets.items[*index], scale, frame.colorUploads[nextUpload]);
+                    applyColorUpload(targets.items[*index], grid, frame.colorUploads[nextUpload]);
                     if (profile) profile->submitMs += ms(tUp0, Clock::now());
                 }
                 ++nextUpload;
+                advanceRelevantUpload();
             }
             if (begin == plan.passes.size()) break;
             const auto index = plan.passes[begin].target;
@@ -190,19 +259,56 @@ public:
             std::size_t end = begin;
             do {
                 if (const auto producer = plan.passes[end].textureSurface) {
-                    gpuDraws[gpuOffsets[end]].colorSource = targets.items[*producer].texture;
-                    gpuDraws[gpuOffsets[end]].colorSourcePage = plan.surfaces[*producer].frame.fbp;
+                    auto& dstDraw = gpuDraws[gpuOffsets[end]];
+                    dstDraw.colorSource = targets.items[*producer].texture;
+                    dstDraw.colorSourcePage = plan.surfaces[*producer].frame.fbp;
+                    if (nativeWide && index == 0 && dstDraw.colorSourcePage == 80u) {
+                        auto& batch = dstDraw.batch;
+                        if (batch.state.prim.type == GS_PRIM_SPRITE && batch.state.prim.fst &&
+                            batch.vertexCount == 2 &&
+                            batch.vertices[0].v == 24 && batch.vertices[1].v == 24 + 480 * 16) {
+                            batch.vertices[0].v = 8;
+                            batch.vertices[1].v = 8 + 480 * 16;
+                        }
+                    }
                 }
                 ++end;
             } while (end < plan.passes.size() && (plan.passes[end].clipped || plan.passes[end].target == index) &&
                      (nextUpload == frame.colorUploads.size() || frame.colorUploads[nextUpload].beforeDraw != end));
+            const auto batchSpan = std::span(gpuDraws).subspan(gpuOffsets[begin], gpuOffsets[end] - gpuOffsets[begin]);
+            auto firstDrawClearsSurface = [&](const GsReplaySurface& surf) -> bool {
+                if (batchSpan.empty()) return false;
+                const auto& b = batchSpan.front().batch;
+                const auto& st = b.state;
+                const auto& ctx = st.context;
+                if (st.prim.type != GS_PRIM_SPRITE || b.vertexCount != 2 || st.prim.tme || st.prim.abe) return false;
+                if (ctx.frame.fbmsk != 0u) return false;
+                const uint64_t test = ctx.test;
+                if ((test & 1u) != 0u && ((test >> 1u) & 7u) != 1u) return false;
+                if ((test & (1ull << 14u)) != 0u) return false;
+                if (ctx.scissor.x0 != 0u || ctx.scissor.y0 != 0u ||
+                    ctx.scissor.x1 + 1u < surf.width() || ctx.scissor.y1 + 1u < surf.height) return false;
+                const float ofx = float(ctx.xyoffset.ofx) / 16.0f;
+                const float ofy = float(ctx.xyoffset.ofy) / 16.0f;
+                const float x0 = std::min(b.vertices[0].x, b.vertices[1].x) - ofx;
+                const float x1 = std::max(b.vertices[0].x, b.vertices[1].x) - ofx;
+                const float y0 = std::min(b.vertices[0].y, b.vertices[1].y) - ofy;
+                const float y1 = std::max(b.vertices[0].y, b.vertices[1].y) - ofy;
+                if (x0 > 0.0f || y0 > 0.0f || x1 < float(surf.width()) || y1 < float(surf.height)) return false;
+                if (surf.depth) {
+                    const bool zte = (test & (1ull << 16u)) != 0u;
+                    const unsigned ztst = unsigned((test >> 17u) & 3u);
+                    if (!zte || ztst != 1u || ctx.zbuf.zmask) return false;
+                }
+                return true;
+            };
             std::optional<GsReplaySeed> seed;
-            if (!initialized[index]) {
+            if (!initialized[index] && !firstDrawClearsSurface(plan.surfaces[index])) {
                 const auto tSeed0 = Clock::now();
                 seed = makeGsReplaySeed(frame.initialVramBytes(), plan.surfaces[index]);
                 if (profile) profile->seedMs += ms(tSeed0, Clock::now());
             }
-            render(targets.items[index], scale, std::span(gpuDraws).subspan(gpuOffsets[begin], gpuOffsets[end] - gpuOffsets[begin]),
+            render(targets.items[index], grid, batchSpan,
                    BLANK, seed ? &*seed : nullptr, initialized[index], profile);
             initialized[index] = true;
             begin = end;
@@ -211,7 +317,7 @@ public:
             const auto tSeed0 = Clock::now();
             const auto seed = makeGsReplaySeed(frame.initialVramBytes(), plan.surfaces.front());
             if (profile) profile->seedMs += ms(tSeed0, Clock::now());
-            render(targets.items.front(), scale, {}, BLANK, &seed, false, profile);
+            render(targets.items.front(), grid, {}, BLANK, &seed, false, profile);
         }
 
         // Copy the visible rectangle only after all passes succeeded. GL's
@@ -244,7 +350,8 @@ public:
     }
 
 private:
-    void applyColorUpload(RenderTexture2D target, int scale, const GsReplayFrame::ColorUpload& upload) const {
+    void applyColorUpload(RenderTexture2D target, GsRasterGrid raster, const GsReplayFrame::ColorUpload& upload) const {
+        const int scale = raster.x;
         const auto& transfer = upload.transfer;
         const unsigned rowWidth = transfer.trxreg.rrw;
         const auto channels = upload.channels();
@@ -274,14 +381,14 @@ private:
                 }
                 const Texture2D row{id, int(length), 1, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8};
                 const int mode = 3;
-                const float grid[] = {float(target.texture.height), float(scale)};
+                const float grid[] = {float(target.texture.height), float(scale), raster.yScale()};
                 const int origin[] = {x, y};
                 BeginShaderMode(shader);
                 SetShaderValue(shader, seedModeLocation, &mode, SHADER_UNIFORM_INT);
-                SetShaderValue(shader, outputLocation, grid, SHADER_UNIFORM_VEC2);
+                SetShaderValue(shader, outputLocation, grid, SHADER_UNIFORM_VEC3);
                 SetShaderValue(shader, uploadOriginLocation, origin, SHADER_UNIFORM_IVEC2);
                 SetShaderValueTexture(shader, samplerLocation, row);
-                DrawRectangle(x * scale, y * scale, int(length) * scale, scale, WHITE);
+                DrawRectangle(x * scale, raster.edge(y), int(length) * scale, raster.edge(y + 1) - raster.edge(y), WHITE);
                 EndShaderMode();
                 UnloadTexture(row);
                 offset += length;
@@ -300,13 +407,14 @@ private:
             const auto pixel = upload.firstPixel + offset;
             const auto length = std::min(count - offset, rowWidth - pixel % rowWidth);
             const int x = int(transfer.trxpos.dsax + pixel % rowWidth) * scale;
-            const int y = target.texture.height - int(transfer.trxpos.dsay + pixel / rowWidth + 1) * scale;
+            const int guestY = int(transfer.trxpos.dsay + pixel / rowWidth);
+            const int y = target.texture.height - raster.edge(guestY + 1);
             row.clear();
             for (std::size_t i = offset; i < offset + length; ++i) {
                 const auto first = upload.pixels.begin() + i * 4;
                 for (int repeat = 0; repeat < scale; ++repeat) row.insert(row.end(), first, first + 4);
             }
-            for (int repeat = 0; repeat < scale; ++repeat)
+            for (int repeat = 0; repeat < raster.edge(guestY + 1) - raster.edge(guestY); ++repeat)
                 glTexSubImage2D(GL_TEXTURE_2D, 0, x, y + repeat, int(length) * scale, 1,
                                 GL_RGBA, GL_UNSIGNED_BYTE, row.data());
             offset += length;
@@ -342,7 +450,15 @@ private:
             const auto width = state.textureWidth;
             const auto height = state.textureHeight;
             if (!snapshot.validTexturePayload())
-                throw std::invalid_argument("Missing or invalid decoded GS texture snapshot");
+                throw std::invalid_argument(
+                    "Missing or invalid decoded GS texture snapshot: status=" + std::to_string(int(snapshot.status)) +
+                    " psm=" + std::to_string(state.context.tex0.psm) +
+                    " cpsm=" + std::to_string(state.context.tex0.cpsm) +
+                    " mxl=" + std::to_string((state.context.tex1 >> 2) & 7u) +
+                    " w=" + std::to_string(width) + " h=" + std::to_string(height) +
+                    " tbp0=" + std::to_string(state.context.tex0.tbp0) +
+                    " enc=" + std::to_string(int(snapshot.encoding)) +
+                    " bytes=" + std::to_string(snapshot.storedBytes().size()));
             auto& draw = draws.emplace_back(GsOpenGlTriangle{snapshot.batch, {}});
             if (state.prim.tme) {
                 auto& texture = textures[snapshot.storageKey()];
@@ -359,16 +475,18 @@ public:
     // Call on the GL thread outside a drawing pass. Validate the whole batch
     // before touching the output so an unsupported draw cannot disappear.
     // The pass owns one depth surface and defaults to guest depth zero.
-    void render(RenderTexture2D target, int scale, std::span<const GsOpenGlTriangle> draws, Color clear,
+    void render(RenderTexture2D target, GsRasterGrid raster, std::span<const GsOpenGlTriangle> draws, Color clear,
                 const GsReplaySeed* seed = nullptr, bool resume = false, GsOpenGlProfile* profile = nullptr) const {
         using Clock = std::chrono::steady_clock;
         const auto ms = [](Clock::time_point a, Clock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
         };
+        const int scale = raster.x;
         if (profile) ++profile->passes;
         if (!target.id || target.texture.width <= 0 || target.texture.height <= 0 ||
             target.texture.format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 ||
-            scale < 1 || scale > 4 || target.texture.width % scale || target.texture.height % scale)
+            scale < 1 || scale > 4 || target.texture.width % scale || raster.yDenominator <= 0 ||
+            raster.yNumerator < raster.yDenominator || raster.edge(raster.guestRows(target.texture.height)) != target.texture.height)
             throw std::invalid_argument("Invalid GS raster target or scale");
         const GSZbufReg* depth = nullptr;
         bool needsDestination = false;
@@ -403,7 +521,7 @@ public:
         if (seed) {
             const auto tSeedUp0 = Clock::now();
             const auto width = target.texture.width / scale;
-            const auto height = target.texture.height / scale;
+            const auto height = raster.guestRows(target.texture.height);
             const auto bytes = std::size_t(width) * height * 4;
             if (seed->width != width || seed->height != height || seed->color.size() != bytes ||
                 (seedDepth && seed->depth.size() != bytes) || (depth && !seedDepth) || resume)
@@ -426,6 +544,7 @@ public:
             bool restored{false};
             bool blendEnabled{false};
             bool depthEnabled{false};
+            bool cullEnabled{false};
             GLboolean oldDepthMask{GL_TRUE};
             std::array<GLboolean, 4> oldColorMask{GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
             GLint oldDepthFunc{GL_LESS};
@@ -436,6 +555,7 @@ public:
                 inTextureMode = true;
                 blendEnabled = glIsEnabled(GL_BLEND);
                 depthEnabled = glIsEnabled(GL_DEPTH_TEST);
+                cullEnabled = glIsEnabled(GL_CULL_FACE);
                 glGetBooleanv(GL_DEPTH_WRITEMASK, &oldDepthMask);
                 glGetBooleanv(GL_COLOR_WRITEMASK, oldColorMask.data());
                 glGetIntegerv(GL_DEPTH_FUNC, &oldDepthFunc);
@@ -460,6 +580,8 @@ public:
                 glDepthMask(oldDepthMask);
                 glColorMask(oldColorMask[0], oldColorMask[1], oldColorMask[2], oldColorMask[3]);
                 glClearDepth(oldDepthClear);
+                if (cullEnabled) glEnable(GL_CULL_FACE);
+                else glDisable(GL_CULL_FACE);
                 if (depthEnabled) rlEnableDepthTest();
                 else rlDisableDepthTest();
                 if (blendEnabled) rlEnableColorBlend();
@@ -485,30 +607,22 @@ public:
         if (depth || seedDepth) rlEnableDepthTest();
         else rlDisableDepthTest();
         if (seed) {
-            const float grid[] = {float(target.texture.height), float(scale)};
+            const float grid[] = {float(target.texture.height), float(scale), raster.yScale()};
             const int seedMode = seedDepth ? 2 : 1;
             glDepthFunc(GL_ALWAYS);
             BeginShaderMode(shader);
             SetShaderValue(shader, seedModeLocation, &seedMode, SHADER_UNIFORM_INT);
-            SetShaderValue(shader, outputLocation, grid, SHADER_UNIFORM_VEC2);
+            SetShaderValue(shader, outputLocation, grid, SHADER_UNIFORM_VEC3);
             SetShaderValueTexture(shader, samplerLocation, initial.color);
             if (seedDepth) SetShaderValueTexture(shader, destinationLocation, initial.depth);
             DrawRectangle(0, 0, target.texture.width, target.texture.height, WHITE);
             EndShaderMode();
             if (profile) ++profile->drawCalls;
         }
-        constexpr std::array<GLenum, 4> comparisons{GL_NEVER, GL_ALWAYS, GL_LEQUAL, GL_LESS};
-        BeginShaderMode(shader);
-        for (const auto& draw : draws) {
-            const auto& context = draw.batch.state.context;
-            const auto test = depthTest(context);
-            if (test == 0) continue;
-            // A sprite compares its full second-vertex Z with the stored Z16.
-            // A value above every stored depth passes both GEQUAL and GREATER.
-            glDepthFunc(usesWideSpriteZ(draw.batch) ? GL_ALWAYS : comparisons[test]);
-            drawPrimitive(draw, target.texture, scale, destination, profile);
+        if (!draws.empty()) {
+            rlDrawRenderBatchActive();
+            renderBatchedDraws(draws, target.texture, raster, destination, profile);
         }
-        EndShaderMode();
         renderScope.finish();
         if (profile) profile->submitMs += ms(tSub0, Clock::now());
     }
@@ -539,13 +653,24 @@ private:
         return (context.test & 1) ? int((context.test >> 1) & 7) : 1;
     }
 
-    bool canReadAttachment(const GSContext& context) const {
-        // A single submitted rectangle reads each destination pixel at most
-        // once. Preserve the pre-draw copy when AFAIL can submit a second pass.
-        const int comparison = gsAlphaComparison(context);
-        const unsigned failAction = (context.test >> 12) & 3u;
-        return textureBarrier && (comparison <= 1 || failAction == 0 ||
-                                  (failAction == 2 && !gsReplayWritesDepth(context)));
+    bool canReadAttachment(const GSContext&) const {
+        // Each primitive pass covers every output pixel at most once, and the
+        // two AFAIL passes operate on disjoint alpha-test pixel sets.
+        return textureBarrier != nullptr;
+    }
+
+    static bool passesAlphaTestCpu(int alpha, int reference, int comparison) noexcept {
+        switch (comparison) {
+        case 0: return false;
+        case 1: return true;
+        case 2: return alpha < reference;
+        case 3: return alpha <= reference;
+        case 4: return alpha == reference;
+        case 5: return alpha >= reference;
+        case 6: return alpha > reference;
+        case 7: return alpha != reference;
+        default: return false;
+        }
     }
 
     static bool readsDestination(const GSDrawState& state) {
@@ -589,7 +714,7 @@ private:
             throw std::invalid_argument("Unsupported GS depth format or overlapping surface base");
         if (state.prim.tme) {
             const auto format = context.tex0.psm;
-            if ((format != GS_PSM_CT32 && format != GS_PSM_T8 && format != GS_PSM_T4) || context.tex0.tfx > 1 ||
+            if ((format != GS_PSM_CT32 && format != GS_PSM_CT24 && format != GS_PSM_T8 && format != GS_PSM_T4) || context.tex0.tfx > 1 ||
                 ((context.tex1 >> 2) & 7) || !std::has_single_bit(state.textureWidth) ||
                 !std::has_single_bit(state.textureHeight) || state.textureWidth > 1024 || state.textureHeight > 1024 ||
                 !draw.texture.id || draw.texture.id == target.texture.id || draw.texture.width != state.textureWidth ||
@@ -604,14 +729,14 @@ private:
                     throw std::invalid_argument("GS texture addressing outside the decoded snapshot");
             }
         }
-        const double maxDepth = sprite ? std::numeric_limits<uint32_t>::max() : 65535u;
+        const double maxDepth = std::numeric_limits<uint32_t>::max();
         for (const auto& vertex : std::span(draw.batch.vertices).first(draw.batch.vertexCount)) {
             if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y) || vertex.x < 0 || vertex.y < 0 ||
                 vertex.x >= 4096 || vertex.y >= 4096)
                 throw std::invalid_argument("Invalid GS triangle coordinates");
             if (usesDepth(context) && (!(vertex.z >= 0 && vertex.z <= maxDepth) || vertex.z != std::floor(vertex.z)))
                 throw std::invalid_argument(sprite ? "GS sprite depth outside unsigned 32-bit integer range" :
-                                                     "GS triangle depth outside supported 16-bit integer range");
+                                                     "GS triangle depth outside unsigned 32-bit integer range");
             if (state.prim.tme && !state.prim.fst &&
                 (!(vertex.q > 1e-8f && vertex.q <= 64) ||
                  !(std::abs(vertex.s) <= 4096.0f * vertex.q) || !(std::abs(vertex.t) <= 4096.0f * vertex.q)))
@@ -620,116 +745,718 @@ private:
         }
     }
 
-    void drawPrimitive(const GsOpenGlTriangle& draw, Texture2D attachment, int scale, Texture2D destination,
-                       GsOpenGlProfile* profile = nullptr) const {
-        const int width = attachment.width, height = attachment.height;
-        const auto& state = draw.batch.state;
-        const auto& context = state.context;
-        const auto& scissor = context.scissor;
-        std::array<Vector2, 3> positions{};
-        std::array<Vector4, 3> colors{};
-        std::array<Vector3, 3> coordinates{};
-        std::array<float, 3> depths{};
-        std::array<float, 3> fogFactors{};
-        const bool interpolateDepth = usesDepth(context);
-        const int sprite = state.prim.type == GS_PRIM_SPRITE;
-        for (size_t index = 0; index < positions.size(); ++index) {
-            const auto& vertex = draw.batch.vertices[sprite && index == 2 ? 1 : index];
-            positions[index] = {vertex.x - (context.xyoffset.ofx >> 4), vertex.y - (context.xyoffset.ofy >> 4)};
-            colors[index] = {float(vertex.r), float(vertex.g), float(vertex.b), float(vertex.a)};
-            coordinates[index] = state.prim.fst ? Vector3{float(vertex.u), float(vertex.v), 1.0f}
-                                              : Vector3{vertex.s, vertex.t, vertex.q};
-            if (interpolateDepth) {
-                // The GS writes the low halfword after the full-width sprite comparison.
-                depths[index] = sprite ? float(uint32_t(draw.batch.vertices[1].z) & 0xffffu) : float(vertex.z);
-            }
-            fogFactors[index] = float(vertex.fog);
-        }
-        const auto [a, b, c] = positions;
-        const int left = std::max(int(scissor.x0), int(std::floor(std::min({a.x, b.x, c.x}))));
-        const int right = std::min({int(scissor.x1) + 1, width / scale, int(std::ceil(std::max({a.x, b.x, c.x}))) + 1});
-        const int top = std::max(int(scissor.y0), int(std::floor(std::min({a.y, b.y, c.y}))));
-        const int bottom = std::min({int(scissor.y1) + 1, height / scale, int(std::ceil(std::max({a.y, b.y, c.y}))) + 1});
-        if (left >= right || top >= bottom) return;
+    struct BatchCommand {
+        uint32_t primIndex{};
+        uint32_t drawIndex{};
+        GLenum depthFunc{GL_ALWAYS};
+        bool rgbMask{true};
+        bool alphaMask{true};
+        bool depthMask{false};
+        GLuint texId{};
+        GLuint colorSrcId{};
+        bool readsDst{false};
+        bool samePrimSecondPass{false};
+        int left{}, top{}, right{}, bottom{};
+    };
 
-        const bool readDestination = readsDestination(state);
-        if (readDestination && canReadAttachment(context)) {
-            // A rectangle covers each output pixel at most once. The shader
-            // fetches that same texel, with a barrier after prior writes.
-            textureBarrier();
-            destination = attachment;
-            if (profile) ++profile->destinationBarriers;
-        } else if (readDestination) {
-            // Copy the affected rectangle after the preceding draw has flushed.
-            // Sampling the live framebuffer attachment is undefined in OpenGL.
-            rlActiveTextureSlot(0);
-            glBindTexture(GL_TEXTURE_2D, destination.id);
-            const int bottomY = height - bottom * scale;
-            const int copyW = (right - left) * scale;
-            const int copyH = (bottom - top) * scale;
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, left * scale, bottomY, left * scale, bottomY, copyW, copyH);
-            glBindTexture(GL_TEXTURE_2D, 0);
-            if (profile) {
-                ++profile->destinationCopies;
-                profile->destinationCopyPixels += uint64_t(copyW) * uint64_t(copyH);
+    void renderBatchedDraws(std::span<const GsOpenGlTriangle> draws, Texture2D attachment, GsRasterGrid raster,
+                            Texture2D destination, GsOpenGlProfile* profile) const {
+        const int width = attachment.width, height = attachment.height, scale = raster.x;
+        constexpr std::array<GLenum, 4> comparisons{GL_NEVER, GL_ALWAYS, GL_LEQUAL, GL_LESS};
+
+        primDataScratch.clear();
+        batchCmdScratch.clear();
+        primDataScratch.reserve(draws.size() * 36);
+        batchCmdScratch.reserve(draws.size());
+
+        const auto f2u = [](float value) noexcept -> uint32_t { return std::bit_cast<uint32_t>(value); };
+        const auto packRgba = [](uint8_t r, uint8_t g, uint8_t b, uint8_t a) noexcept -> uint32_t {
+            return uint32_t(r) | (uint32_t(g) << 8) | (uint32_t(b) << 16) | (uint32_t(a) << 24);
+        };
+
+        uint32_t currentDrawIndex = 0;
+        for (const auto& draw : draws) {
+            const uint32_t drawIdx = currentDrawIndex++;
+            const auto& state = draw.batch.state;
+            const auto& context = state.context;
+            const auto zTest = depthTest(context);
+            if (zTest == 0) continue;
+
+            std::array<Vector2, 3> positions{};
+            std::array<uint32_t, 3> packedColors{};
+            std::array<Vector3, 3> coordinates{};
+            std::array<float, 3> depths{};
+            std::array<uint8_t, 3> fogFactors{};
+            const bool interpolateDepth = usesDepth(context);
+            const int sprite = state.prim.type == GS_PRIM_SPRITE;
+            for (size_t index = 0; index < positions.size(); ++index) {
+                const auto& vertex = draw.batch.vertices[sprite && index == 2 ? 1 : index];
+                positions[index] = {vertex.x - (context.xyoffset.ofx >> 4), vertex.y - (context.xyoffset.ofy >> 4)};
+                packedColors[index] = packRgba(vertex.r, vertex.g, vertex.b, vertex.a);
+                coordinates[index] = state.prim.fst ? Vector3{float(vertex.u), float(vertex.v), 1.0f}
+                                                  : Vector3{vertex.s, vertex.t, vertex.q};
+                if (interpolateDepth) {
+                    depths[index] = sprite ? float(uint32_t(draw.batch.vertices[1].z) & 0xffffu)
+                                           : float(uint32_t(vertex.z) & 0xffffu);
+                }
+                fogFactors[index] = vertex.fog;
+            }
+            const auto& scissor = context.scissor;
+            const auto [a, b, c] = positions;
+            const int left = std::max(int(scissor.x0), int(std::floor(std::min({a.x, b.x, c.x}))));
+            const int right = std::min({int(scissor.x1) + 1, width / scale, int(std::ceil(std::max({a.x, b.x, c.x}))) + 1});
+            const int top = std::max(int(scissor.y0), int(std::floor(std::min({a.y, b.y, c.y}))));
+            const int bottom = std::min({int(scissor.y1) + 1, raster.guestRows(height), int(std::ceil(std::max({a.y, b.y, c.y}))) + 1});
+            if (left >= right || top >= bottom) continue;
+
+            bool useTriGeom = false;
+            if (!sprite) {
+                const float ax = a.x - c.x, ay = a.y - c.y;
+                const float bx = b.x - c.x, by = b.y - c.y;
+                const float absDet = std::abs(by * ax - bx * ay);
+                if (absDet < 0.001f) continue;
+                const int bboxArea = (right - left) * (bottom - top);
+                if (bboxArea >= 1024) {
+                    const float e0 = std::hypot(b.x - c.x, b.y - c.y);
+                    const float e1 = std::hypot(c.x - a.x, c.y - a.y);
+                    const float e2 = std::hypot(a.x - b.x, a.y - b.y);
+                    const float minAlt = absDet / std::max({e0, e1, e2, 1.0f});
+                    useTriGeom = minAlt >= 4.0f;
+                }
+            }
+
+            // Compute exact integer range of rgba.a before alpha test / blend.
+            int vMinA = 0, vMaxA = 255;
+            if (!state.prim.iip || sprite) {
+                const int va = int(draw.batch.vertices[sprite ? 1 : 2].a);
+                vMinA = vMaxA = va;
+            } else {
+                const int va0 = int(draw.batch.vertices[0].a);
+                const int va1 = int(draw.batch.vertices[1].a);
+                const int va2 = int(draw.batch.vertices[2].a);
+                if (va0 == va1 && va1 == va2) {
+                    vMinA = vMaxA = va2;
+                } else {
+                    const int mn = std::min({va0, va1, va2});
+                    const int mx = std::max({va0, va1, va2});
+                    vMinA = std::max(0, mn - 1);
+                    vMaxA = std::min(255, mx + 1);
+                }
+            }
+            int alphaMin = vMinA, alphaMax = vMaxA;
+            if (state.prim.tme && context.tex0.tcc != 0) {
+                const int texMinA = draw.colorSource.id ? 0 : int(draw.textureMinAlpha);
+                const int texMaxA = draw.colorSource.id ? 255 : int(draw.textureMaxAlpha);
+                if (context.tex0.tfx == 1) {
+                    alphaMin = texMinA;
+                    alphaMax = texMaxA;
+                } else {
+                    alphaMin = std::min(255, (texMinA * vMinA) >> 7);
+                    alphaMax = std::min(255, (texMaxA * vMaxA) >> 7);
+                }
+            }
+
+            const bool writeDepth = gsReplayWritesDepth(context);
+            int alphaComparison = gsAlphaComparison(context);
+            const int alphaReference = int((context.test >> 4) & 255);
+            const unsigned failAction = (context.test >> 12) & 3u;
+            const int destinationAlpha = context.test & (1u << 14) ? int((context.test >> 15) & 1) : -1;
+            const bool hasDate = destinationAlpha >= 0;
+
+            bool emitPass1 = false;
+            bool emitPass2 = false;
+            if (alphaComparison > 1 && failAction == 1 && !writeDepth) {
+                // Pass 1 and Pass 2 both write (T, T, F) on complementary pixel sets.
+                alphaComparison = 1;
+                emitPass1 = true;
+            } else {
+                bool anyPass = false, anyFail = false;
+                for (int val = alphaMin; val <= alphaMax; ++val) {
+                    if (passesAlphaTestCpu(val, alphaReference, alphaComparison)) anyPass = true;
+                    else anyFail = true;
+                    if (anyPass && anyFail) break;
+                }
+                emitPass1 = (alphaComparison != 0) && anyPass;
+                emitPass2 = (alphaComparison != 1) && anyFail &&
+                            (failAction == 1 || (failAction == 2 && writeDepth) || failAction == 3);
+            }
+            if (!emitPass1 && !emitPass2) continue;
+
+            // Determine whether blending actually depends on destination pixels.
+            bool effectiveAbe = state.prim.abe && (!state.pabe || alphaMax >= 128);
+            bool blendKeepsDstRgb = false;
+            if (effectiveAbe && !state.pabe) {
+                const unsigned sel = unsigned(context.alpha & 255u);
+                const unsigned fix = unsigned((context.alpha >> 32) & 255u);
+                if ((state.colclamp & 1u) != 0 &&
+                    ((sel == 0x44u && alphaMin == 128 && alphaMax == 128) || (sel == 0x64u && fix == 128u))) {
+                    effectiveAbe = false;
+                } else if ((sel == 0x44u || sel == 0x48u) && alphaMin == 0 && alphaMax == 0) {
+                    effectiveAbe = false;
+                    blendKeepsDstRgb = true;
+                }
+            }
+
+            const GLenum depthFunc = usesWideSpriteZ(draw.batch) ? GL_ALWAYS : comparisons[zTest];
+            const uint32_t packedFogFactors = uint32_t(fogFactors[0]) | (uint32_t(fogFactors[1]) << 8) |
+                                              (uint32_t(fogFactors[2]) << 16);
+            const uint32_t packedFogColor = uint32_t(state.fogR) | (uint32_t(state.fogG) << 8) |
+                                            (uint32_t(state.fogB) << 16);
+            const uint32_t packedModes =
+                (state.prim.iip ? 1u : 0u) | (state.prim.tme ? 2u : 0u) | (state.prim.fst ? 4u : 0u) |
+                ((context.tex0.tfx & 1u) << 3) | ((context.tex0.tcc != 0 ? 1u : 0u) << 4) |
+                ((state.linearFilter ? 1u : 0u) << 5) | ((state.prim.fge ? 1u : 0u) << 6) |
+                ((sprite ? 1u : 0u) << 7) | ((useTriGeom ? 1u : 0u) << 8);
+            const uint32_t packedWrapU = uint32_t(context.clamp & 3u) |
+                                         (uint32_t((context.clamp >> 4) & 0xfffffu) << 2);
+            const uint32_t packedWrapV = uint32_t((context.clamp >> 2) & 3u) |
+                                         (uint32_t((context.clamp >> 24) & 0xfffffu) << 2);
+            const uint32_t packedColorSrc =
+                (uint32_t(context.tex0.tbp0 / GSMem::BLOCKS_PER_PAGE) & 511u) |
+                ((uint32_t(context.tex0.tbw) & 255u) << 9) |
+                ((draw.colorSourcePage & 511u) << 17) |
+                ((uint32_t(draw.colorSource.id ? scale : 0) & 7u) << 26);
+            const float px0 = float(left * scale);
+            const float px1 = float(right * scale);
+            const float py0 = float(height - raster.edge(bottom));
+            const float py1 = float(height - raster.edge(top));
+
+            bool emittedFirst = false;
+            const auto appendSubpass = [&](bool failedAlpha, bool rgb, bool alpha, bool depth, bool isSecondPass) {
+                if (blendKeepsDstRgb) rgb = false;
+                if (!rgb && !alpha && !depth) return;
+                const bool passUsesBlend = effectiveAbe && rgb;
+                const bool passReadsDst = passUsesBlend || hasDate;
+                const uint32_t packedBlend =
+                    (passUsesBlend ? 1u : 0u) | (uint32_t(context.alpha & 255u) << 1) |
+                    (uint32_t((context.alpha >> 32) & 255u) << 9) |
+                    (uint32_t(state.colclamp & 1u) << 17) | ((state.pabe ? 1u : 0u) << 18);
+                const uint32_t packedAlphaTest =
+                    (uint32_t(alphaComparison) & 15u) | ((uint32_t(alphaReference) & 255u) << 4) |
+                    ((failedAlpha ? 1u : 0u) << 12) | (uint32_t(destinationAlpha + 1) << 13);
+
+                const uint32_t primIndex = static_cast<uint32_t>(primDataScratch.size() / 36);
+                const std::array<uint32_t, 36> record{
+                    // Slot 0: pos0.xy, pos1.xy
+                    f2u(positions[0].x), f2u(positions[0].y), f2u(positions[1].x), f2u(positions[1].y),
+                    // Slot 1: pos2.xy, depth0, depth1
+                    f2u(positions[2].x), f2u(positions[2].y), f2u(depths[0]), f2u(depths[1]),
+                    // Slot 2: depth2, coord0.xyz
+                    f2u(depths[2]), f2u(coordinates[0].x), f2u(coordinates[0].y), f2u(coordinates[0].z),
+                    // Slot 3: coord1.xyz, coord2.x
+                    f2u(coordinates[1].x), f2u(coordinates[1].y), f2u(coordinates[1].z), f2u(coordinates[2].x),
+                    // Slot 4: coord2.yz, spare, spare
+                    f2u(coordinates[2].y), f2u(coordinates[2].z), 0u, 0u,
+                    // Slot 5: packedColors[0..2], packedFogFactors
+                    packedColors[0], packedColors[1], packedColors[2], packedFogFactors,
+                    // Slot 6: state0 (fogColor, modes, blend, alphaTest)
+                    packedFogColor, packedModes, packedBlend, packedAlphaTest,
+                    // Slot 7: state1 (wrapU, wrapV, colorSrc, spare)
+                    packedWrapU, packedWrapV, packedColorSrc, 0u,
+                    // Slot 8: GL pixel scissor / quad bounds (px0, py0, px1, py1)
+                    f2u(px0), f2u(py0), f2u(px1), f2u(py1),
+                };
+                primDataScratch.insert(primDataScratch.end(), record.begin(), record.end());
+                batchCmdScratch.push_back(BatchCommand{
+                    primIndex, drawIdx, depthFunc, rgb, alpha, depth,
+                    state.prim.tme ? draw.texture.id : 0u,
+                    draw.colorSource.id,
+                    passReadsDst,
+                    isSecondPass && emittedFirst,
+                    left, top, right, bottom,
+                });
+                emittedFirst = true;
+            };
+
+            if (emitPass1) appendSubpass(false, true, true, writeDepth, false);
+            if (emitPass2) {
+                switch (failAction) {
+                case 1: appendSubpass(true, true, true, false, true); break;   // FB_ONLY
+                case 2: appendSubpass(true, false, false, true, true); break;  // ZB_ONLY
+                case 3: appendSubpass(true, true, false, false, true); break;  // RGB_ONLY
+                }
             }
         }
-        const int modes[] = {state.prim.iip, state.prim.tme, state.prim.fst,
-                             context.tex0.tfx | ((context.tex0.tcc != 0) << 1) | (int(state.linearFilter) << 2) |
-                                 (int(state.prim.fge) << 3)};
-        const int fogColor[] = {state.fogR, state.fogG, state.fogB};
-        const int blend[] = {state.prim.abe, int(context.alpha & 255), int((context.alpha >> 32) & 255),
-                             int(state.colclamp & 1) | (int(state.pabe) << 1)};
-        const int wrap[] = {int(context.clamp & 3), int((context.clamp >> 2) & 3),
-                            int((context.clamp >> 4) & 0xfffff), int((context.clamp >> 24) & 0xfffff)};
-        const int sourceLayout[] = {int(context.tex0.tbp0 / GSMem::BLOCKS_PER_PAGE), context.tex0.tbw,
-                                    int(draw.colorSourcePage), draw.colorSource.id ? scale : 0};
-        const float output[] = {float(height), float(scale)};
-        const int alphaComparison = gsAlphaComparison(context);
-        const int alphaReference = int((context.test >> 4) & 255);
-        const int destinationAlpha = context.test & (1u << 14) ? int((context.test >> 15) & 1) : -1;
-        const auto submit = [&](bool failedAlpha, bool rgb, bool alpha, bool depth) {
-            const int test[] = {alphaComparison, alphaReference, failedAlpha, destinationAlpha};
-            glColorMask(rgb, rgb, rgb, alpha);
-            glDepthMask(depth);
-            // The pass owns the shader. rlDrawRenderBatchActive unbinds the
-            // GL program, so bind it once for this set of uniform writes.
-            rlEnableShader(shader.id);
-            const auto uniform = [](int location, const void* value, int type, int count = 1) {
-                if (location >= 0) rlSetUniform(location, value, type, count);
-            };
-            const int seedMode = 0;
-            uniform(seedModeLocation, &seedMode, SHADER_UNIFORM_INT);
-            uniform(positionsLocation, positions.data(), SHADER_UNIFORM_VEC2, 3);
-            uniform(colorsLocation, colors.data(), SHADER_UNIFORM_VEC4, 3);
-            uniform(textureCoordinatesLocation, coordinates.data(), SHADER_UNIFORM_VEC3, 3);
-            uniform(depthsLocation, depths.data(), SHADER_UNIFORM_VEC3);
-            uniform(fogFactorsLocation, fogFactors.data(), SHADER_UNIFORM_VEC3);
-            uniform(fogColorLocation, fogColor, SHADER_UNIFORM_IVEC3);
-            uniform(outputLocation, output, SHADER_UNIFORM_VEC2);
-            uniform(modesLocation, modes, SHADER_UNIFORM_IVEC4);
-            uniform(spriteLocation, &sprite, SHADER_UNIFORM_INT);
-            uniform(wrapLocation, wrap, SHADER_UNIFORM_IVEC4);
-            uniform(colorSourceLayoutLocation, sourceLayout, SHADER_UNIFORM_IVEC4);
-            uniform(blendLocation, blend, SHADER_UNIFORM_IVEC4);
-            uniform(alphaTestLocation, test, SHADER_UNIFORM_IVEC4);
-            if (state.prim.tme && samplerLocation >= 0) rlSetUniformSampler(samplerLocation, draw.texture.id);
-            if (draw.colorSource.id && colorSourceLocation >= 0) rlSetUniformSampler(colorSourceLocation, draw.colorSource.id);
-            if (readDestination && destinationLocation >= 0) rlSetUniformSampler(destinationLocation, destination.id);
-            DrawRectangle(left * scale, top * scale, (right - left) * scale, (bottom - top) * scale, WHITE);
-            // Submit before the next draw changes masks or copies the destination.
-            rlDrawRenderBatchActive();
-            if (profile) ++profile->drawCalls;
+
+        if (batchCmdScratch.empty()) return;
+
+        // Upload all primitive records for this pass in a single orphaned TBO transfer.
+        glDisable(GL_CULL_FACE);
+        glUseProgram(batchShader.id);
+        glUniform3f(batchOutputLocation, float(height), float(scale), raster.yScale());
+        glUniform1f(batchOutputWidthLocation, float(width));
+        glBindVertexArray(batchVao);
+        glBindBuffer(GL_TEXTURE_BUFFER, batchTboBuffer);
+        glBufferData(GL_TEXTURE_BUFFER, static_cast<GLsizeiptr>(primDataScratch.size() * sizeof(uint32_t)),
+                     primDataScratch.data(), GL_STREAM_DRAW);
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_BUFFER, batchTboTexture);
+        glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, batchTboBuffer);
+
+        GLenum curDepthFunc = 0;
+        bool curRgb = true, curAlpha = true, curDepth = true;
+        bool maskInitialized = false;
+        GLuint curTex0 = 0, curTex1 = 0, curTex2 = 0;
+        bool targetColorDirty = true; // ClearBackground / seed / resumed surface preceded this pass.
+        uint32_t singleDirtyDraw = std::numeric_limits<uint32_t>::max();
+
+        const auto applyState = [&](GLenum depthFunc, bool rgb, bool alpha, bool depth,
+                                    GLuint tex0, GLuint tex1, GLuint tex2) {
+            if (depthFunc != curDepthFunc) {
+                glDepthFunc(depthFunc);
+                curDepthFunc = depthFunc;
+            }
+            if (!maskInitialized || rgb != curRgb || alpha != curAlpha) {
+                glColorMask(rgb, rgb, rgb, alpha);
+                curRgb = rgb;
+                curAlpha = alpha;
+            }
+            if (!maskInitialized || depth != curDepth) {
+                glDepthMask(depth);
+                curDepth = depth;
+            }
+            maskInitialized = true;
+            if (tex0 && tex0 != curTex0) {
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, tex0);
+                curTex0 = tex0;
+            }
+            if (tex1 && tex1 != curTex1) {
+                glActiveTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, tex1);
+                curTex1 = tex1;
+            }
+            if (tex2 && tex2 != curTex2) {
+                glActiveTexture(GL_TEXTURE2);
+                glBindTexture(GL_TEXTURE_2D, tex2);
+                curTex2 = tex2;
+            }
         };
-        const bool writeDepth = gsReplayWritesDepth(context);
-        if (alphaComparison != 0) submit(false, true, true, writeDepth);
-        if (alphaComparison == 1) return;
-        switch ((context.test >> 12) & 3) {
-        case 1: submit(true, true, true, false); break; // FB_ONLY
-        case 2: if (writeDepth) submit(true, false, false, true); break; // ZB_ONLY
-        case 3: submit(true, true, false, false); break; // RGB_ONLY
+
+        struct GuestRect { int left, top, right, bottom; };
+        std::vector<GuestRect> activeRects;
+        std::array<uint64_t, 8> tileMask{};
+        const auto computeTileMask = [](int left, int top, int right, int bottom) noexcept {
+            std::array<uint64_t, 8> bits{};
+            const int tx0 = std::clamp(left >> 5, 0, 31);
+            const int tx1 = std::clamp((right - 1) >> 5, 0, 31);
+            const int ty0 = std::clamp(top >> 5, 0, 15);
+            const int ty1 = std::clamp((bottom - 1) >> 5, 0, 15);
+            const uint32_t rowBits = (tx1 - tx0 >= 31) ? 0xffffffffu : (((1u << (tx1 - tx0 + 1)) - 1u) << tx0);
+            for (int ty = ty0; ty <= ty1; ++ty) {
+                bits[ty >> 1] |= uint64_t(rowBits) << ((ty & 1) * 32);
+            }
+            return bits;
+        };
+
+        const std::size_t cmdCount = batchCmdScratch.size();
+        for (std::size_t i = 0; i < cmdCount;) {
+            const auto& first = batchCmdScratch[i];
+            const bool readsDst = first.readsDst;
+            GLuint tex0 = first.texId;
+            GLuint tex1 = first.colorSrcId;
+            std::size_t end = i + 1;
+
+            if (!readsDst) {
+                while (end < cmdCount) {
+                    const auto& next = batchCmdScratch[end];
+                    if (next.readsDst || next.depthFunc != first.depthFunc ||
+                        next.rgbMask != first.rgbMask || next.alphaMask != first.alphaMask ||
+                        next.depthMask != first.depthMask) break;
+                    if (next.texId && tex0 && next.texId != tex0) break;
+                    if (next.colorSrcId && tex1 && next.colorSrcId != tex1) break;
+                    if (next.texId) tex0 = next.texId;
+                    if (next.colorSrcId) tex1 = next.colorSrcId;
+                    ++end;
+                }
+            } else if (textureBarrier) {
+                const bool writesColor = first.rgbMask || first.alphaMask;
+                activeRects.clear();
+                tileMask.fill(0);
+                if (writesColor) {
+                    activeRects.push_back({first.left, first.top, first.right, first.bottom});
+                    tileMask = computeTileMask(first.left, first.top, first.right, first.bottom);
+                }
+                while (end < cmdCount) {
+                    const auto& next = batchCmdScratch[end];
+                    if (!next.readsDst || next.depthFunc != first.depthFunc ||
+                        next.rgbMask != first.rgbMask || next.alphaMask != first.alphaMask ||
+                        next.depthMask != first.depthMask) break;
+                    if (next.texId && tex0 && next.texId != tex0) break;
+                    if (next.colorSrcId && tex1 && next.colorSrcId != tex1) break;
+                    if (writesColor) {
+                        const auto nextMask = computeTileMask(next.left, next.top, next.right, next.bottom);
+                        bool mayOverlap = false;
+                        for (std::size_t w = 0; w < tileMask.size(); ++w) {
+                            if (tileMask[w] & nextMask[w]) { mayOverlap = true; break; }
+                        }
+                        if (mayOverlap) {
+                            bool overlaps = false;
+                            for (const auto& r : activeRects) {
+                                if (next.left < r.right && r.left < next.right &&
+                                    next.top < r.bottom && r.top < next.bottom) {
+                                    overlaps = true;
+                                    break;
+                                }
+                            }
+                            if (overlaps) break;
+                        }
+                        for (std::size_t w = 0; w < tileMask.size(); ++w) tileMask[w] |= nextMask[w];
+                        activeRects.push_back({next.left, next.top, next.right, next.bottom});
+                    }
+                    if (next.texId) tex0 = next.texId;
+                    if (next.colorSrcId) tex1 = next.colorSrcId;
+                    ++end;
+                }
+            }
+
+            GLuint tex2 = 0;
+            if (readsDst) {
+                if (textureBarrier) {
+                    // Pass 2 of the same primitive discards all pixels written by Pass 1,
+                    // so if only Pass 1 of this exact primitive wrote since the last barrier,
+                    // every pixel read by Pass 2 is still untouched.
+                    const bool skipSamePrimBarrier = (end == i + 1) && first.samePrimSecondPass &&
+                                                     singleDirtyDraw == first.drawIndex;
+                    if (targetColorDirty && !skipSamePrimBarrier) {
+                        textureBarrier();
+                        targetColorDirty = false;
+                        singleDirtyDraw = std::numeric_limits<uint32_t>::max();
+                        if (profile) ++profile->destinationBarriers;
+                    }
+                    tex2 = attachment.id;
+                } else {
+                    tex2 = destination.id;
+                    if (!first.samePrimSecondPass) {
+                        glActiveTexture(GL_TEXTURE2);
+                        glBindTexture(GL_TEXTURE_2D, destination.id);
+                        curTex2 = destination.id;
+                        const int bottomY = height - raster.edge(first.bottom);
+                        const int copyW = (first.right - first.left) * scale;
+                        const int copyH = raster.edge(first.bottom) - raster.edge(first.top);
+                        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, first.left * scale, bottomY,
+                                            first.left * scale, bottomY, copyW, copyH);
+                        if (profile) {
+                            ++profile->destinationCopies;
+                            profile->destinationCopyPixels += uint64_t(copyW) * uint64_t(copyH);
+                        }
+                    }
+                }
+            }
+
+            applyState(first.depthFunc, first.rgbMask, first.alphaMask, first.depthMask, tex0, tex1, tex2);
+            glDrawArrays(GL_TRIANGLES, static_cast<GLint>(first.primIndex * 6),
+                         static_cast<GLsizei>((end - i) * 6));
+            if (first.rgbMask || first.alphaMask) {
+                if (!targetColorDirty && (end == i + 1) && !first.samePrimSecondPass) {
+                    singleDirtyDraw = first.drawIndex;
+                } else {
+                    singleDirtyDraw = std::numeric_limits<uint32_t>::max();
+                }
+                targetColorDirty = true;
+            }
+            if (profile) ++profile->drawCalls;
+            i = end;
         }
+
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_BUFFER, 0);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindBuffer(GL_TEXTURE_BUFFER, 0);
+        glBindVertexArray(0);
+        glUseProgram(0);
     }
+
+    static constexpr const char* BatchVertexShader = R"GLSL(#version 330
+uniform usamplerBuffer gsPrimData;
+uniform vec3 outputGrid;
+uniform float outputWidth;
+
+flat out vec4 vPos01;
+flat out vec4 vPos2Z01;
+flat out vec4 vZ2Coord0;
+flat out vec4 vCoord12a;
+flat out vec2 vCoord2bc;
+flat out uvec4 vColorsFog;
+flat out uvec4 vState0;
+flat out uvec4 vState1;
+flat out vec4 vScissorGl;
+
+void main() {
+    int primId = gl_VertexID / 6;
+    int corner = gl_VertexID - primId * 6;
+    int base = primId * 9;
+
+    vPos01 = uintBitsToFloat(texelFetch(gsPrimData, base + 0));
+    vPos2Z01 = uintBitsToFloat(texelFetch(gsPrimData, base + 1));
+    vZ2Coord0 = uintBitsToFloat(texelFetch(gsPrimData, base + 2));
+    vCoord12a = uintBitsToFloat(texelFetch(gsPrimData, base + 3));
+    vCoord2bc = uintBitsToFloat(texelFetch(gsPrimData, base + 4)).xy;
+    vColorsFog = texelFetch(gsPrimData, base + 5);
+    vState0 = texelFetch(gsPrimData, base + 6);
+    vState1 = texelFetch(gsPrimData, base + 7);
+    vScissorGl = uintBitsToFloat(texelFetch(gsPrimData, base + 8));
+
+    bool useTriGeom = (vState0.y & 256u) != 0u;
+    if (useTriGeom) {
+        if (corner >= 3) {
+            gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+            return;
+        }
+        vec2 p0 = vPos01.xy;
+        vec2 p1 = vPos01.zw;
+        vec2 p2 = vPos2Z01.xy;
+        vec2 a = p0 - p2;
+        vec2 b = p1 - p2;
+        float absDet = abs(b.y * a.x - b.x * a.y);
+        float h0 = absDet / max(length(p1 - p2), 1e-4);
+        float h1 = absDet / max(length(p2 - p0), 1e-4);
+        float h2 = absDet / max(length(p0 - p1), 1e-4);
+        float e0 = max(0.0005, 1.5 / max(h0, 1.0));
+        float e1 = max(0.0005, 1.5 / max(h1, 1.0));
+        float e2 = max(0.0005, 1.5 / max(h2, 1.0));
+        vec2 gp;
+        if (corner == 0) gp = (1.0 + e1 + e2) * p0 - e1 * p1 - e2 * p2;
+        else if (corner == 1) gp = -e0 * p0 + (1.0 + e0 + e2) * p1 - e2 * p2;
+        else gp = -e0 * p0 - e1 * p1 + (1.0 + e0 + e1) * p2;
+        float glX = gp.x * outputGrid.y;
+        float glY = outputGrid.x - gp.y * outputGrid.z;
+        gl_Position = vec4((2.0 * glX / outputWidth) - 1.0, (2.0 * glY / outputGrid.x) - 1.0, 0.0, 1.0);
+        return;
+    }
+
+    bool right = (corner == 1 || corner == 2 || corner == 4);
+    bool top = (corner == 2 || corner == 4 || corner == 5);
+    float px = right ? vScissorGl.z : vScissorGl.x;
+    float py = top ? vScissorGl.w : vScissorGl.y;
+    gl_Position = vec4((2.0 * px / outputWidth) - 1.0, (2.0 * py / outputGrid.x) - 1.0, 0.0, 1.0);
+}
+)GLSL";
+
+    static constexpr const char* BatchFragmentShader = R"GLSL(#version 330
+flat in vec4 vPos01;
+flat in vec4 vPos2Z01;
+flat in vec4 vZ2Coord0;
+flat in vec4 vCoord12a;
+flat in vec2 vCoord2bc;
+flat in uvec4 vColorsFog;
+flat in uvec4 vState0;
+flat in uvec4 vState1;
+flat in vec4 vScissorGl;
+
+out vec4 finalColor;
+uniform vec3 outputGrid; // Attachment height and host samples per GS pixel in X and Y.
+uniform sampler2D gsTexture;
+uniform sampler2D gsDestination;
+uniform sampler2D gsColorSource;
+
+int wrapTexel(int coord, int size, int mode, int region) {
+    if (mode == 0) return coord & (size - 1);
+    if (mode == 2) return clamp(coord, region & 1023, region >> 10);
+    return clamp(coord, 0, size - 1);
+}
+
+ivec4 readTexelColorSource(ivec2 address, ivec2 size, ivec4 wrapMode, ivec4 colorSourceLayout) {
+    int scale = colorSourceLayout.w;
+    vec2 sampling = outputGrid.yz;
+    vec2 guestPoint = (vec2(address) + 0.5) / sampling;
+    ivec2 guest = ivec2(floor(guestPoint));
+    ivec2 wrapped = ivec2(wrapTexel(guest.x, size.x, wrapMode.x, wrapMode.z),
+                          wrapTexel(guest.y, size.y, wrapMode.y, wrapMode.w));
+    int page = (colorSourceLayout.x + (wrapped.y / 32) * colorSourceLayout.y + wrapped.x / 64) & 511;
+    int relative = page - colorSourceLayout.z;
+    ivec2 producerSize = textureSize(gsColorSource, 0);
+    int stride = producerSize.x / (64 * scale);
+    int producerRows = int(round(float(producerSize.y) / sampling.y));
+    if (relative >= 0 && relative < stride * (producerRows / 32)) {
+        ivec2 producer = ivec2((relative % stride) * 64 + wrapped.x % 64,
+                              (relative / stride) * 32 + wrapped.y % 32);
+        ivec2 pixel = ivec2(floor((vec2(producer) + fract(guestPoint)) * sampling));
+        int first = int(ceil(float(producer.y) * sampling.y - 0.5));
+        int end = int(ceil(float(producer.y + 1) * sampling.y - 0.5));
+        pixel.y = clamp(pixel.y, first, end - 1);
+        pixel.y = producerSize.y - 1 - pixel.y;
+        return ivec4(round(texelFetch(gsColorSource, pixel, 0) * 255.0));
+    }
+    return ivec4(round(texelFetch(gsTexture, wrapped, 0) * 255.0));
+}
+
+ivec4 lerpTexels(ivec4 first, ivec4 last, int weight) {
+    return first + (((last - first) * weight) >> 4);
+}
+
+ivec4 sampleTexture(vec2 position, ivec2 size, bool linearFilter, ivec4 wrapMode, ivec4 colorSourceLayout) {
+    if (colorSourceLayout.w == 0) {
+        if (!linearFilter) {
+            ivec2 g = ivec2(position);
+            ivec2 wrapped = ivec2(wrapTexel(g.x, size.x, wrapMode.x, wrapMode.z),
+                                  wrapTexel(g.y, size.y, wrapMode.y, wrapMode.w));
+            return ivec4(round(texelFetch(gsTexture, wrapped, 0) * 255.0));
+        }
+        vec2 centered = position - 0.5;
+        ivec2 origin = ivec2(floor(centered));
+        ivec2 weight = ivec2(fract(centered) * 16.0);
+        int x0 = wrapTexel(origin.x, size.x, wrapMode.x, wrapMode.z);
+        int x1 = wrapTexel(origin.x + 1, size.x, wrapMode.x, wrapMode.z);
+        int y0 = wrapTexel(origin.y, size.y, wrapMode.y, wrapMode.w);
+        int y1 = wrapTexel(origin.y + 1, size.y, wrapMode.y, wrapMode.w);
+        ivec4 c00 = ivec4(round(texelFetch(gsTexture, ivec2(x0, y0), 0) * 255.0));
+        ivec4 c10 = ivec4(round(texelFetch(gsTexture, ivec2(x1, y0), 0) * 255.0));
+        ivec4 c01 = ivec4(round(texelFetch(gsTexture, ivec2(x0, y1), 0) * 255.0));
+        ivec4 c11 = ivec4(round(texelFetch(gsTexture, ivec2(x1, y1), 0) * 255.0));
+        ivec4 top = lerpTexels(c00, c10, weight.x);
+        ivec4 bottom = lerpTexels(c01, c11, weight.x);
+        return lerpTexels(top, bottom, weight.y);
+    }
+    position *= outputGrid.yz;
+    if (!linearFilter)
+        return readTexelColorSource(ivec2(floor(position)), size, wrapMode, colorSourceLayout);
+    vec2 centered = position - 0.5;
+    ivec2 origin = ivec2(floor(centered));
+    ivec2 weight = ivec2(fract(centered) * 16.0);
+    ivec4 top = lerpTexels(readTexelColorSource(origin, size, wrapMode, colorSourceLayout),
+                           readTexelColorSource(origin + ivec2(1, 0), size, wrapMode, colorSourceLayout), weight.x);
+    ivec4 bottom = lerpTexels(readTexelColorSource(origin + ivec2(0, 1), size, wrapMode, colorSourceLayout),
+                              readTexelColorSource(origin + ivec2(1, 1), size, wrapMode, colorSourceLayout), weight.x);
+    return lerpTexels(top, bottom, weight.y);
+}
+
+ivec3 selectColor(int selector, ivec3 source, ivec3 destination) {
+    if (selector == 0) return source;
+    if (selector == 1) return destination;
+    return ivec3(0);
+}
+
+bool passesAlphaTest(int alpha, int reference, int comparison) {
+    switch (comparison) {
+        case 0: return false;
+        case 1: return true;
+        case 2: return alpha < reference;
+        case 3: return alpha <= reference;
+        case 4: return alpha == reference;
+        case 5: return alpha >= reference;
+        case 6: return alpha > reference;
+        case 7: return alpha != reference;
+    }
+    return false;
+}
+
+vec4 unpackColor(uint p) {
+    return vec4(float(p & 255u), float((p >> 8) & 255u), float((p >> 16) & 255u), float(p >> 24));
+}
+
+void main() {
+    if (gl_FragCoord.x < vScissorGl.x || gl_FragCoord.x > vScissorGl.z ||
+        gl_FragCoord.y < vScissorGl.y || gl_FragCoord.y > vScissorGl.w) discard;
+
+    uint modesBits = vState0.y;
+    bool sprite = (modesBits & 128u) != 0u;
+    vec2 point = vec2(gl_FragCoord.x, outputGrid.x - gl_FragCoord.y) / outputGrid.yz;
+    vec3 weights;
+    vec2 spriteUV;
+    if (sprite) {
+        vec2 first = vPos01.xy;
+        vec2 last = vPos01.zw;
+        if (any(lessThan(point, min(first, last))) || any(greaterThanEqual(point, max(first, last)))) discard;
+        spriteUV = (point - first) / (last - first);
+        weights = vec3(0, 0, 1);
+    } else {
+        vec2 a = vPos01.xy - vPos2Z01.xy;
+        vec2 b = vPos01.zw - vPos2Z01.xy;
+        vec2 p = point - vPos2Z01.xy;
+        float denominator = b.y*a.x - b.x*a.y;
+        if (abs(denominator) < 0.001) discard;
+        float w0 = (b.y*p.x - b.x*p.y) / denominator;
+        float w1 = (a.x*p.y - a.y*p.x) / denominator;
+        weights = vec3(w0, w1, 1.0 - w0 - w1);
+        if (any(lessThan(weights, vec3(-0.0001)))) discard;
+    }
+
+    vec3 depths = vec3(vPos2Z01.z, vPos2Z01.w, vZ2Coord0.x);
+    float z = depths.z + dot(depths.xy - depths.zz, weights.xy);
+    gl_FragDepth = (65535.0 - floor(clamp(z, 0.0, 65535.0))) / 65535.0;
+
+    vec4 c2 = unpackColor(vColorsFog.z);
+    vec4 shade = c2;
+    if ((modesBits & 1u) != 0u) {
+        vec4 c0 = unpackColor(vColorsFog.x);
+        vec4 c1 = unpackColor(vColorsFog.y);
+        shade.rgb = c0.rgb*weights.x + c1.rgb*weights.y + c2.rgb*weights.z;
+        shade.a = c2.a + (c0.a - c2.a)*weights.x + (c1.a - c2.a)*weights.y;
+    }
+    ivec4 rgba = ivec4(clamp(shade, 0.0, 255.0));
+
+    if ((modesBits & 2u) != 0u) {
+        vec3 coord0 = vZ2Coord0.yzw;
+        vec3 coord1 = vCoord12a.xyz;
+        vec3 coord2 = vec3(vCoord12a.w, vCoord2bc);
+        ivec2 size = textureSize(gsTexture, 0);
+        bool fst = (modesBits & 4u) != 0u;
+        vec3 uvq = coord0*weights.x + coord1*weights.y + coord2*weights.z;
+        vec2 texelPosition = fst ? vec2(ivec2(uvq.xy) & 65535) / 16.0
+            : uvq.xy * (1.0 / (abs(uvq.z) > 1e-8 ? uvq.z : 1.0)) * vec2(size);
+        if (sprite) {
+            vec2 first = coord0.xy;
+            vec2 last = coord1.xy;
+            texelPosition = fst ? mix(first, last, spriteUV) / 16.0
+                : mix(first / coord0.z, last / coord1.z, spriteUV) * vec2(size);
+        }
+        ivec4 wrapMode = ivec4(int(vState1.x & 3u), int(vState1.y & 3u),
+                               int(vState1.x >> 2), int(vState1.y >> 2));
+        uint csrc = vState1.z;
+        ivec4 colorSourceLayout = ivec4(int(csrc & 511u), int((csrc >> 9) & 255u),
+                                        int((csrc >> 17) & 511u), int((csrc >> 26) & 7u));
+        ivec4 texel = sampleTexture(texelPosition, size, (modesBits & 32u) != 0u, wrapMode, colorSourceLayout);
+        bool decal = (modesBits & 8u) != 0u;
+        bool useAlpha = (modesBits & 16u) != 0u;
+        rgba.rgb = decal ? texel.rgb : min(ivec3(255), (texel.rgb * rgba.rgb) >> 7);
+        if (useAlpha) rgba.a = decal ? texel.a : min(255, (texel.a * rgba.a) >> 7);
+    }
+
+    if ((modesBits & 64u) != 0u) {
+        uint fc = vState0.x;
+        ivec3 fogColor = ivec3(int(fc & 255u), int((fc >> 8) & 255u), int((fc >> 16) & 255u));
+        uint ff = vColorsFog.w;
+        vec3 fogFactors = vec3(float(ff & 255u), float((ff >> 8) & 255u), float((ff >> 16) & 255u));
+        int fog = int(clamp(dot(weights, fogFactors), 0.0, 255.0));
+        rgba.rgb = ((rgba.rgb * fog) >> 8) + ((fogColor * (255 - fog)) >> 8);
+    }
+
+    uint at = vState0.w;
+    int acmp = int(at & 15u);
+    int aref = int((at >> 4) & 255u);
+    bool failedAlpha = (at & 4096u) != 0u;
+    int destAlpha = int((at >> 13) & 3u) - 1;
+    if (passesAlphaTest(rgba.a, aref, acmp) == failedAlpha) discard;
+
+    uint bl = vState0.z;
+    bool abe = (bl & 1u) != 0u;
+    bool pabe = (bl & (1u << 18)) != 0u;
+    bool blend = abe && (!pabe || (rgba.a & 128) != 0);
+    ivec4 dst;
+    if (blend || destAlpha >= 0)
+        dst = ivec4(round(texelFetch(gsDestination, ivec2(gl_FragCoord.xy), 0) * 255.0));
+    if (destAlpha >= 0 && (dst.a >> 7) != destAlpha) discard;
+    if (blend) {
+        int selectors = int((bl >> 1) & 255u);
+        int fix = int((bl >> 9) & 255u);
+        bool colclamp = (bl & (1u << 17)) != 0u;
+        ivec3 a = selectColor(selectors & 3, rgba.rgb, dst.rgb);
+        ivec3 b = selectColor((selectors >> 2) & 3, rgba.rgb, dst.rgb);
+        int factor = (selectors >> 4) & 3;
+        int c = factor == 0 ? rgba.a : (factor == 1 ? dst.a : fix);
+        ivec3 d = selectColor((selectors >> 6) & 3, rgba.rgb, dst.rgb);
+        ivec3 result = (((a - b) * c) >> 7) + d;
+        rgba.rgb = colclamp ? clamp(result, 0, 255) : result & 255;
+    }
+    finalColor = vec4(rgba) / 255.0;
+}
+)GLSL";
 
     static constexpr const char* FragmentShader = R"GLSL(#version 330
 out vec4 finalColor;
@@ -739,7 +1466,7 @@ uniform vec3 coordinates[3];
 uniform vec3 depths;
 uniform vec3 fogFactors;
 uniform ivec3 fogColor;
-uniform vec2 outputGrid;
+uniform vec3 outputGrid; // Attachment height and host samples per GS pixel in X and Y.
 uniform ivec4 modes;
 uniform int sprite;
 uniform ivec4 wrapMode;
@@ -760,7 +1487,9 @@ int wrapTexel(int coord, int size, int mode, int region) {
 
 ivec4 readTexel(ivec2 address, ivec2 size) {
     int scale = max(colorSourceLayout.w, 1);
-    ivec2 guest = ivec2(floor(vec2(address) / float(scale)));
+    vec2 sampling = colorSourceLayout.w != 0 ? outputGrid.yz : vec2(1);
+    vec2 guestPoint = (vec2(address) + 0.5) / sampling;
+    ivec2 guest = ivec2(floor(guestPoint));
     ivec2 wrapped = ivec2(wrapTexel(guest.x, size.x, wrapMode.x, wrapMode.z),
                           wrapTexel(guest.y, size.y, wrapMode.y, wrapMode.w));
     if (colorSourceLayout.w != 0) {
@@ -768,10 +1497,14 @@ ivec4 readTexel(ivec2 address, ivec2 size) {
         int relative = page - colorSourceLayout.z;
         ivec2 producerSize = textureSize(gsColorSource, 0);
         int stride = producerSize.x / (64 * scale);
-        if (relative >= 0 && relative < stride * (producerSize.y / (32 * scale))) {
+        int producerRows = int(round(float(producerSize.y) / sampling.y));
+        if (relative >= 0 && relative < stride * (producerRows / 32)) {
             ivec2 producer = ivec2((relative % stride) * 64 + wrapped.x % 64,
                                   (relative / stride) * 32 + wrapped.y % 32);
-            ivec2 pixel = producer * scale + (address - guest * scale);
+            ivec2 pixel = ivec2(floor((vec2(producer) + fract(guestPoint)) * sampling));
+            int first = int(ceil(float(producer.y) * sampling.y - 0.5));
+            int end = int(ceil(float(producer.y + 1) * sampling.y - 0.5));
+            pixel.y = clamp(pixel.y, first, end - 1);
             pixel.y = producerSize.y - 1 - pixel.y;
             return ivec4(round(texelFetch(gsColorSource, pixel, 0) * 255.0));
         }
@@ -784,7 +1517,7 @@ ivec4 lerpTexels(ivec4 first, ivec4 last, int weight) {
 }
 
 ivec4 sampleTexture(vec2 position, ivec2 size) {
-    if (colorSourceLayout.w != 0) position *= float(colorSourceLayout.w);
+    if (colorSourceLayout.w != 0) position *= outputGrid.yz;
     if ((modes.w & 4) == 0)
         return readTexel(ivec2(colorSourceLayout.w != 0 ? floor(position) : position), size);
     vec2 centered = position - 0.5;
@@ -816,7 +1549,7 @@ bool passesAlphaTest(int alpha, int reference, int comparison) {
 }
 
 void main() {
-    vec2 point = vec2(gl_FragCoord.x, outputGrid.x - gl_FragCoord.y) / outputGrid.y;
+    vec2 point = vec2(gl_FragCoord.x, outputGrid.x - gl_FragCoord.y) / outputGrid.yz;
     if (seedMode != 0) {
         ivec2 texel = ivec2(point);
         if (seedMode == 3) texel -= uploadOrigin;
@@ -893,6 +1626,12 @@ void main() {
 )GLSL";
 
     Shader shader{};
+    Shader batchShader{};
+    GLuint batchVao{};
+    GLuint batchTboBuffer{};
+    GLuint batchTboTexture{};
+    GLint batchOutputLocation{-1};
+    GLint batchOutputWidthLocation{-1};
     TextureBarrier textureBarrier{};
     int positionsLocation{}, colorsLocation{}, textureCoordinatesLocation{}, depthsLocation{}, outputLocation{};
     int modesLocation{}, spriteLocation{}, wrapLocation{}, samplerLocation{}, blendLocation{}, alphaTestLocation{};
@@ -900,14 +1639,26 @@ void main() {
     int fogFactorsLocation{}, fogColorLocation{};
     struct CachedGlTexture {
         std::weak_ptr<const std::vector<uint8_t>> source;
+        const std::vector<uint8_t>* rawPtr = nullptr;
         Texture2D texture{};
         uint64_t lastUse{};
         GsSnapshotEncoding encoding = GsSnapshotEncoding::Rgba;
+        uint8_t minAlpha = 0;
+        uint8_t maxAlpha = 255;
+    };
+    struct SnapshotTextureInfo {
+        Texture2D texture{};
+        uint8_t minAlpha = 0;
+        uint8_t maxAlpha = 255;
     };
     mutable std::vector<CachedGlTexture> snapshotTextureCache;
+    mutable std::vector<GsOpenGlTriangle> gpuDrawsScratch;
+    mutable std::vector<std::size_t> gpuOffsetsScratch;
     mutable std::vector<Texture2D> seedPool;
     mutable std::vector<Texture2D> destinationPool;
     mutable std::vector<RenderTexture2D> targetPool;
+    mutable std::vector<uint32_t> primDataScratch;
+    mutable std::vector<BatchCommand> batchCmdScratch;
     mutable uint64_t glCacheTick{};
 
     static Texture2D createRgbaTexture(int width, int height, const void* pixels) {
@@ -941,41 +1692,67 @@ void main() {
         }
     }
 
-    Texture2D acquireSnapshotTexture(const GsTextureSnapshot& snapshot, uint64_t frameBatchTick,
-                                     std::size_t& uploadedCount) const {
+    static std::pair<uint8_t, uint8_t> computeAlphaRange(std::span<const uint8_t> rgba) noexcept {
+        if (rgba.size() < 4) return {0, 255};
+        uint8_t minA = 255, maxA = 0;
+        for (std::size_t i = 3; i < rgba.size(); i += 4) {
+            const uint8_t a = rgba[i];
+            if (a < minA) minA = a;
+            if (a > maxA) maxA = a;
+            if (minA == 0 && maxA == 255) break;
+        }
+        return {minA, maxA};
+    }
+
+    SnapshotTextureInfo acquireSnapshotTexture(const GsTextureSnapshot& snapshot, uint64_t frameBatchTick,
+                                               std::size_t& uploadedCount) const {
         const auto& state = snapshot.batch.state;
         const int width = state.textureWidth;
         const int height = state.textureHeight;
         if (!snapshot.validTexturePayload())
-            throw std::invalid_argument("Missing or invalid decoded GS texture snapshot");
+            throw std::invalid_argument(
+                "Missing or invalid decoded GS texture snapshot: status=" + std::to_string(int(snapshot.status)) +
+                " psm=" + std::to_string(state.context.tex0.psm) +
+                " cpsm=" + std::to_string(state.context.tex0.cpsm) +
+                " mxl=" + std::to_string((state.context.tex1 >> 2) & 7u) +
+                " w=" + std::to_string(width) + " h=" + std::to_string(height) +
+                " tbp0=" + std::to_string(state.context.tex0.tbp0) +
+                " enc=" + std::to_string(int(snapshot.encoding)) +
+                " bytes=" + std::to_string(snapshot.storedBytes().size()));
         if (!state.prim.tme) return {};
 
+        const auto* targetPtr = snapshot.rgba.get();
         for (auto& entry : snapshotTextureCache) {
+            if (entry.rawPtr != targetPtr || entry.encoding != snapshot.encoding ||
+                entry.texture.width != width || entry.texture.height != height) continue;
             const auto locked = entry.source.lock();
-            if (locked && locked.get() == snapshot.rgba.get() && entry.encoding == snapshot.encoding &&
-                entry.texture.width == width && entry.texture.height == height) {
+            if (locked && locked.get() == targetPtr) {
                 entry.lastUse = ++glCacheTick;
-                return entry.texture;
+                return {entry.texture, entry.minAlpha, entry.maxAlpha};
             }
         }
 
         std::vector<uint8_t> scratch;
         const auto pixels = snapshot.decodedPixels(scratch);
+        const auto [minA, maxA] = computeAlphaRange(pixels);
         for (auto& entry : snapshotTextureCache) {
             if (entry.lastUse < frameBatchTick && entry.source.expired() &&
                 entry.texture.width == width && entry.texture.height == height) {
                 updateRgbaTexture(entry.texture, pixels.data());
                 entry.source = snapshot.rgba;
+                entry.rawPtr = targetPtr;
                 entry.encoding = snapshot.encoding;
+                entry.minAlpha = minA;
+                entry.maxAlpha = maxA;
                 entry.lastUse = ++glCacheTick;
                 ++uploadedCount;
-                return entry.texture;
+                return {entry.texture, minA, maxA};
             }
         }
 
         Texture2D tex = createRgbaTexture(width, height, pixels.data());
         ++uploadedCount;
-        if (snapshotTextureCache.size() >= 128) {
+        if (snapshotTextureCache.size() >= 256) {
             auto victim = snapshotTextureCache.end();
             for (auto it = snapshotTextureCache.begin(); it != snapshotTextureCache.end(); ++it) {
                 if (it->lastUse >= frameBatchTick) continue;
@@ -987,16 +1764,16 @@ void main() {
             }
             if (victim != snapshotTextureCache.end()) {
                 destroyRgbaTexture(victim->texture);
-                *victim = {snapshot.rgba, tex, ++glCacheTick, snapshot.encoding};
-                return tex;
+                *victim = {snapshot.rgba, targetPtr, tex, ++glCacheTick, snapshot.encoding, minA, maxA};
+                return {tex, minA, maxA};
             }
         }
-        snapshotTextureCache.push_back({snapshot.rgba, tex, ++glCacheTick, snapshot.encoding});
-        return tex;
+        snapshotTextureCache.push_back({snapshot.rgba, targetPtr, tex, ++glCacheTick, snapshot.encoding, minA, maxA});
+        return {tex, minA, maxA};
     }
 
     void trimSnapshotCache() const noexcept {
-        while (snapshotTextureCache.size() > 128) {
+        while (snapshotTextureCache.size() > 256) {
             auto victim = std::min_element(snapshotTextureCache.begin(), snapshotTextureCache.end(),
                                            [](const CachedGlTexture& a, const CachedGlTexture& b) {
                                                return a.lastUse < b.lastUse;

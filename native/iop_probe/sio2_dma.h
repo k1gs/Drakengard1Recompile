@@ -34,6 +34,7 @@ class Sio2Dma {
     }
 public:
     explicit Sio2Dma(QuiescentSio2& device):sio(device) {}
+    bool anyActive() const noexcept { return transfers[0].active || transfers[1].active; }
     static bool channel(uint32_t address) { return address==0x1f801548 || address==0x1f801558; }
     template<class Memory> void validateStart(const Memory& memory,uint32_t address,uint32_t value) const {
         const unsigned channel=address==0x1f801558;

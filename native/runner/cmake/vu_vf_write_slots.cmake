@@ -47,12 +47,16 @@ function(drakengard_prepare_vu_writeback_header upstream_root header_dir)
     };]=]
         "micro VU ACC slot declaration")
     drakengard_replace_pinned(header
+        "        bool valid = false;\n        bool writesMac = false;"
+        "        bool writesMac = false;" "micro VU flag slot declaration")
+    drakengard_replace_pinned(header
         [=[    uint32_t m_vfWriteSlots = 0;
     std::array<PendingViWrite, kMaxPendingViWrites> m_viWritePipeline{};]=]
         [=[    uint32_t m_vfWriteSlots = 0;
     uint8_t m_storeSlots = 0;
     uint8_t m_viWriteSlots = 0;
     uint8_t m_accWriteSlots = 0;
+    uint8_t m_flagSlots = 0;
     std::array<PendingViWrite, kMaxPendingViWrites> m_viWritePipeline{};]=]
         "micro VU writeback occupancy masks")
     file(CONFIGURE OUTPUT "${header_dir}/runtime/ps2_vu1.h" CONTENT "${header}" @ONLY)

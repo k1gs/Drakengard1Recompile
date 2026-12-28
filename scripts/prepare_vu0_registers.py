@@ -1,8 +1,9 @@
-"""Prepare private compiler units with discarded VF0 writes and guarded SUBs."""
+"""Prepare private EE units with VU register/minmax and packed-halfword semantics."""
 import argparse
 import hashlib
 from pathlib import Path
 import re
+from prepare_mmi_halfwords import correct_halfword_mmi
 
 ROOT = Path(__file__).resolve().parents[1]
 ELF_SHA256 = "065a94591d295bb936a8dca92e722c3bd72cd05848c7274b26d572b0f782e918"
@@ -18,6 +19,7 @@ VF0 = r"ctx\s*->\s*vu0_vf\s*\[\s*0\s*\]"
 WRITE = re.compile(VF0 + r"\s*=(?!=)")
 SIMPLE_WRITE = re.compile(VF0 + r"[ \t]*=[ \t]*(?P<rhs>[^;\n]+);")
 OTHER_WRITE = re.compile(VF0 + r"\s*(?:[+*/&|^-]=|\+\+|--)")
+MINMAX = re.compile(r"_mm_(min|max)_ps\((?=ctx->vu0_vf\[)")
 
 
 def _grid_sub(text, binding):
@@ -45,7 +47,7 @@ def _grid_sub(text, binding):
 
 def prepare_source(text, name):
     """Pure transform. Accept originals only, so prepared text cannot hide drift."""
-    if MARKER in text or DISCARD in text or '"ee_vu0_sub.h"' in text:
+    if MARKER in text or DISCARD in text or '"ee_vu0_sub.h"' in text or '"ee_vu_minmax.h"' in text:
         raise ValueError("Expected original generated source, not a prepared unit")
     if OTHER_WRITE.search(text):
         raise ValueError("Unreviewed VF0 assignment operator")
@@ -66,7 +68,16 @@ def prepare_source(text, name):
                 raise ValueError("Unreviewed nested VF0 assignment")
         text = SIMPLE_WRITE.sub(lambda m: f'{DISCARD}({m.group("rhs")});', text)
         changed = True
-    return (MARKER + '\n#include "ee_vu0_sub.h"\n' + text) if changed else text
+    text, minmax = MINMAX.subn(lambda m: f'drakengard::vu{m.group(1).capitalize()}(', text)
+    if re.search(r"_mm_(?:min|max)_ps\(", text):
+        raise ValueError("Unreviewed non-VU min/max emitter")
+    text, halfwords = correct_halfword_mmi(text)
+    if not changed and not minmax and not halfwords:
+        return text
+    headers = ('#include "ee_vu0_sub.h"\n' if changed else '')
+    if minmax:
+        headers += '#include "ee_vu_minmax.h"\n'
+    return MARKER + '\n' + headers + text
 
 
 def prepare(source, output, elf):

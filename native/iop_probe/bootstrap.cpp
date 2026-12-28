@@ -63,8 +63,9 @@ int main(int argc, char** argv) {
         std::unique_ptr<drakengard::IsoMedia> media;
         std::unique_ptr<drakengard::CdvdDevice> cdvd;
         if (discPath) {
-            if (!verifyEuropeIso(discPath)) throw std::runtime_error("CDVD hardware input refused: wrong Europe ISO SHA-256");
-            media = std::make_unique<drakengard::IsoMedia>(discPath);
+            auto disc = drakengard::openEuropeDisc(std::filesystem::path(discPath));
+            if (!disc) throw std::runtime_error("CDVD hardware input refused: wrong Europe ISO SHA-256");
+            media = std::make_unique<drakengard::IsoMedia>(std::move(disc));
             std::optional<std::array<uint8_t, 4>> mecha;
             if (mechaPath) {
                 std::ifstream input(mechaPath, std::ios::binary);

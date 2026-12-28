@@ -150,12 +150,13 @@ void testFifoAndDma() {
     const uint32_t to = 0x1000b400u;
     dma.write(to + 0x10, 0x40u);
     dma.write(to + 0x20, 2u);
+    check(!dma.active());
     dma.write(to, 0x101u); // STR + to-IPU normal mode
     dma.pump(ipu, ram, false);
-    check(dma.read(to + 0x20) == 2u && !dma.takeCompletions());
+    check(dma.active() && dma.read(to + 0x20) == 2u && !dma.takeCompletions());
     dma.pump(ipu, ram, true);
     check(dma.read(to + 0x20) == 0u && dma.read(to + 0x10) == 0x60u);
-    check(dma.takeCompletions() == (1u << 4));
+    check(!dma.active() && dma.takeCompletions() == (1u << 4));
     check(!dma.takeCompletions());
     ipu.write(EeIpu::Command,0x40000000u);
     check(ipu.read(EeIpu::Command)==0x30313233u); // Data came from actual DMA RAM.
@@ -165,7 +166,7 @@ void testFifoAndDma() {
     for (unsigned i = 0; i < 8; ++i) push(ipu, quad(uint8_t(i)));
     dma.write(to + 0x10, 0x40u); dma.write(to + 0x20, 1u); dma.write(to, 0x101u);
     dma.pump(ipu, ram, true);
-    check(dma.read(to + 0x20) == 1u && (dma.read(to) & 0x100u) != 0u);
+    check(dma.active() && dma.read(to + 0x20) == 1u && (dma.read(to) & 0x100u) != 0u);
     ipu.write(EeIpu::Command, 0x00000000u);
     dma.pump(ipu, ram, true);
     check(dma.read(to + 0x20) == 0u && dma.takeCompletions() == (1u << 4));
@@ -184,7 +185,7 @@ void testFifoAndDma() {
     const uint32_t from=0x1000b000u;
     dma.write(from+0x20,1); dma.write(from,0x100);
     dma.pump(ipu,ram,true);
-    check(dma.read(from+0x20)==1 && (dma.read(from)&0x100) && !dma.takeCompletions());
+    check(dma.active() && dma.read(from+0x20)==1 && (dma.read(from)&0x100) && !dma.takeCompletions());
     refuses([&] { ipu.write(EeIpu::Command, 0x10000001u); }); // invalid opcode
     refuses([&] { ipu.write(EeIpu::Command, 0x40000040u); }); // invalid FDEC option
 }

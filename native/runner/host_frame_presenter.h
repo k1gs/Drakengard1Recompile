@@ -1,13 +1,16 @@
 #pragma once
 
+#include "game_picture_aspect.h"
 #include "raylib.h"
 #include "rlgl.h"
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 
 namespace drakengard {
 
-inline Rectangle fitGamePicture(float width, float height) {
-    constexpr float aspect = 4.0f / 3.0f;
+inline Rectangle fitGamePicture(float width, float height, GamePictureAspect format = GamePictureAspect::Pal4x3) {
+    const float aspect = float(gamePictureWidthUnits(format)) / float(gamePictureHeightUnits(format));
     const float pictureWidth = std::min(width, height * aspect);
     const float pictureHeight = pictureWidth / aspect;
     return {(width - pictureWidth) * 0.5f, (height - pictureHeight) * 0.5f,
@@ -15,16 +18,21 @@ inline Rectangle fitGamePicture(float width, float height) {
 }
 
 inline void sizeGameWindow() {
-    if (IsWindowState(FLAG_WINDOW_HIDDEN)) return;
+    if (IsWindowState(FLAG_WINDOW_HIDDEN) && !std::getenv("DRAKENGARD_WINDOW_REVIEW")) return;
     const int monitor = GetCurrentMonitor();
     const int width = GetMonitorWidth(monitor);
     const int height = GetMonitorHeight(monitor);
     if (width <= 0 || height <= 0) return;
-    const auto picture = fitGamePicture(std::min(1280.0f, width * 0.85f), height * 0.85f);
+    const auto format = wideGamePicture() ? GamePictureAspect::Wide16x9 : GamePictureAspect::Pal4x3;
+    const float maxWidth = format == GamePictureAspect::Wide16x9 ? 1920.0f : 1280.0f;
+    const auto picture = fitGamePicture(std::min(maxWidth, width * 0.90f), height * 0.90f, format);
     const auto monitorOrigin = GetMonitorPosition(monitor);
     SetWindowSize(static_cast<int>(picture.width), static_cast<int>(picture.height));
     SetWindowPosition(static_cast<int>(monitorOrigin.x + (width - picture.width) * 0.5f),
                       static_cast<int>(monitorOrigin.y + (height - picture.height) * 0.5f));
+    if (const char* fs = std::getenv("DRAKENGARD_FULLSCREEN"); fs && std::string_view(fs) == "1") {
+        ToggleBorderlessWindowed();
+    }
 }
 
 class HostFramePresenter {
@@ -51,12 +59,13 @@ public:
         shader = {};
     }
 
-    void draw(unsigned activeWidth, unsigned activeHeight, float width, float height) const {
+    void draw(unsigned activeWidth, unsigned activeHeight, float width, float height,
+              GamePictureAspect format = GamePictureAspect::Pal4x3) const {
         if (!frame.id || !activeWidth || !activeHeight || width <= 0 || height <= 0) return;
         const float sourceWidth = static_cast<float>(std::min(activeWidth, static_cast<unsigned>(frame.width)));
         const float sourceHeight = static_cast<float>(std::min(activeHeight, static_cast<unsigned>(frame.height)));
         const Rectangle source{0, 0, sourceWidth, sourceHeight};
-        const Rectangle destination = fitGamePicture(width, height);
+        const Rectangle destination = fitGamePicture(width, height, format);
         const bool useCubic = cubicAvailable() && destination.width >= sourceWidth && destination.height >= sourceHeight;
         if (useCubic) {
             const float activeSize[] = {sourceWidth, sourceHeight};

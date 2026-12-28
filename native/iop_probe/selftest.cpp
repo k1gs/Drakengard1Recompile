@@ -40,6 +40,30 @@ template<class Action> void rejects(Action action, const std::string& reason) {
 int main() {
     try {
         {
+            IopMemory registers;
+            constexpr std::array<uint32_t,4> addresses{0x1f80107c,0x1f801080,0x1f8015fc,0x1f801600};
+            for (uint32_t index=0;index<addresses.size();++index) {
+                const uint32_t address=addresses[index];
+                registers.write32(address,0x11223344+index);
+                registers.write16(address+2,0xab00+index);
+                registers.write8(address+1,0x50+index);
+            }
+            for (uint32_t index=0;index<addresses.size();++index) {
+                const uint32_t address=addresses[index];
+                const uint32_t high=0xab00+index, middle=0x50+index;
+                const uint32_t word=(high<<16)|(middle<<8)|(0x44+index);
+                if (registers.read32(address|0xa0000000u)!=word ||
+                    registers.read16(address+2)!=high || registers.read8(address+1)!=middle)
+                    throw std::runtime_error("IOP register window lost byte lanes or aliased adjacent words");
+            }
+            registers.setInterruptStatus(9);
+            registers.write32(0x1f801070,8);
+            if (registers.read32(0x1f801070)!=8) throw std::runtime_error("I_STAT acknowledge lost its mask");
+            registers.reset();
+            for (const auto address:addresses)
+                if (registers.read32(address)!=0) throw std::runtime_error("IOP register reset retained backing data");
+        }
+        {
             // Distinct rows expose accidental reads from the next framebuffer.
             std::array<uint8_t,512> rows{};
             rows.fill(0xee);
@@ -54,6 +78,17 @@ int main() {
             expandGsFrameScanout(rows,1,511,1);
             if (rows!=unchanged) throw std::runtime_error("GS field-mode scanout was expanded");
             rejects([&] { expandGsFrameScanout(rows,2,511,3); },"storage");
+            for (int scale = 1; scale <= 4; ++scale) {
+                const drakengard::GsRasterGrid uniform(scale);
+                const drakengard::GsRasterGrid wide(scale, 640 * scale * 9 / 16 * 2, 511);
+                for (int row = 0; row < 256; ++row) {
+                    if (uniform.edge(row) != row * scale || wide.guestRows(wide.edge(row)) != row)
+                        throw std::runtime_error("GS raster grid loses guest rows");
+                    for (int y = wide.edge(row); y < wide.edge(row + 1); ++y)
+                        if ((2 * y + 1) * wide.yDenominator / (2 * wide.yNumerator) != row)
+                            throw std::runtime_error("PAL wide raster selected the wrong guest row");
+                }
+            }
         }
         CooperativeClock clock;
         if (clock.charge(32767) || clock.charge(32768)!=4096 || clock.charge(32768) ||
@@ -85,6 +120,40 @@ int main() {
         rejects([&] { invalidBudget.configureRuntimeLimit(256000000); },"before reboot entry");
         invalidBudget.retiredRebootCompletion(1000);
         if (invalidBudget.deadline()!=1024001000) throw std::runtime_error("Maximum finite budget overflowed");
+        IopExecutionBudget combatBudget;
+        combatBudget.configureRuntimeLimit(2560000000u);
+        combatBudget.enableGuestReboot();
+        combatBudget.retiredRebootEntry(100);
+        combatBudget.retiredRebootCompletion(1000);
+        if (combatBudget.deadline()!=2560001000u) throw std::runtime_error("Combat allowance lost its unsigned deadline");
+        rejects([&] { combatBudget.configureRuntimeLimit(IopExecutionBudget::MaxRuntimeLimit); },"before reboot entry");
+        {
+            IopMemory memory;
+            code(memory, {0, 0, 0, 0});
+            BareCallState state;
+            state.budget.configureRuntimeLimit(IopExecutionBudget::MaxRuntimeLimit);
+            state.budget.enableGuestReboot();
+            state.budget.retiredRebootEntry(IopExecutionBudget::PhaseLimit);
+            state.budget.retiredRebootCompletion(15999999u);
+            const auto deadline = state.budget.deadline();
+            if (deadline != 256015999999ull) throw std::runtime_error("Extended combat deadline wrapped");
+            auto crossing = state;
+            crossing.instructions = UINT32_MAX - 1u;
+            const auto across = bareCall(memory, 0x1000, 0, 0, 0x1000, 0x1100, {}, &crossing, 3);
+            if (across.completed || across.instructions != uint64_t{UINT32_MAX} + 2 || crossing.cpu.pc != 0x100c)
+                throw std::runtime_error("IOP retirement count wrapped across a slice");
+            state.instructions = deadline - 2;
+            const auto slice = [&] { return bareCall(memory, 0x1000, 0, 0, 0x1000, 0x1100, {}, &state, 1); };
+            const auto before = slice();
+            if (before.completed || before.instructions != deadline - 1)
+                throw std::runtime_error("Unsigned IOP slice did not reach its last instruction");
+            rejects(slice, "instruction budget");
+            if (state.instructions != deadline || state.cpu.pc != 0x1008)
+                throw std::runtime_error("Unsigned IOP slice did not stop at the exact deadline");
+            rejects(slice, "instruction budget");
+            if (state.instructions != deadline || state.cpu.pc != 0x1008)
+                throw std::runtime_error("A later IOP poll renewed an exhausted deadline");
+        }
         {
             ps2x::iop::detail::IopMemory irqMemory;
             QuietInterrupts videoIrqs; videoIrqs.reset(irqMemory);
@@ -133,6 +202,28 @@ int main() {
             if (inspectEmptyGifChain(ram,0x145,0)) throw std::runtime_error("Empty GIF chain accepted TTE");
         }
         iop_tests::unalignedLoadPairs();
+        {
+            constexpr auto LastWord = IopMemory::RamSize - 4;
+            for (uint32_t alias : {0u, 0x80000000u, 0xa0000000u}) {
+                IopMemory ram;
+                ram.write16(alias | LastWord, 0xffff);
+                if (ram.ownsRamWord(alias | LastWord))
+                    throw std::runtime_error("Partial RAM word accepted as owned code");
+                drakengard::IopTimers timers;
+                timers.write(0x1f801108, 2, 3);
+                timers.write(0x1f801104, 2, 0x10);
+                code(ram, {0x24021234, 0xac820000, 0x8c820000, 0, 0x03e00008, 0});
+                const auto access = bareCall(ram, 0x1000, 0, alias | LastWord,
+                    0x1000, 0x1100, {.timers = &timers});
+                if (access.value != 0x1234 || ram.read32(LastWord) != 0x1234 ||
+                    timers.cycles() != access.instructions || ram.interruptStatus() != (1u << 4))
+                    throw std::runtime_error("RAM alias access lost data or a retired timer event");
+                if (!ram.ownsRamWord(alias | LastWord) || ram.ownsRamWord(alias | (LastWord + 1)))
+                    throw std::runtime_error("Owned IOP instruction word crossed the RAM boundary");
+                rejects([&] { bareCall(ram, 0x1000, 0, alias | (LastWord + 1),
+                    0x1000, 0x1100, {.timers = &timers}); }, "hardware contract");
+            }
+        }
         iop_tests::spdifSetup();
         iop_tests::spuVolumeRegisters();
         iop_tests::spuQuiescentControl();
@@ -699,6 +790,26 @@ int main() {
             throw std::runtime_error("Finite RAM clear was cut short or crossed its end boundary");
         code(memory, {0x1000ffff, 0}); // Deliberate bounded loop.
         rejects([&] { bareCall(memory, 0x1000, 0, 0, 0x1000, 0x1030); }, "instruction budget");
+        {
+            // Idle-loop fast-forward must preserve exact cycle/timer/SPU/IRQ semantics
+            // for both `b self; nop` (0x1000ffff) and `j self; nop` (0x08000400 at 0x1000).
+            for (uint32_t branchWord : {0x1000ffffu, 0x08000400u}) {
+                memory.reset();
+                drakengard::IopTimers idleTimers;
+                SpuIdleVoices idleVoices;
+                idleVoices.enable(0u); // Enable SPU sample clock at cycle 0.
+                idleTimers.write(0x1f801484u, 2, 0x0010u); // Timer 3: target IRQ enabled, 1:1 clock.
+                idleTimers.write(0x1f801488u, 4, 2000u);   // Target at 2000 cycles.
+                code(memory, {branchWord, 0});
+                BareCallState idleState;
+                const auto idleRes = bareCall(memory, 0x1000, 0, 0, 0x1000, 0x1030,
+                    {.timers = &idleTimers, .voices = &idleVoices}, &idleState, 2500);
+                if (idleRes.completed || idleRes.instructions != 2500 ||
+                    idleTimers.cycles() != 2500 || idleVoices.sampleCount() != 2500u / 768u ||
+                    !(memory.interruptStatus() & (1u << 14)))
+                    throw std::runtime_error("IOP idle-loop fast-forward drifted timer, SPU sample, or IRQ state");
+            }
+        }
         std::cout << "Bare IOP return, exception, MMIO, unresolved import, ownership and budget checks passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

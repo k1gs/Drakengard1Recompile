@@ -6,10 +6,12 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string_view>
 #include <thread>
 #include <type_traits>
@@ -29,7 +31,9 @@ struct GsFifoPublishTransfer {
     ~GsFifoPublishTransfer() { view.store(GsFifoTransferView::from(actual),std::memory_order_relaxed); }
 };
 struct GsCpuFifoTotals {
-    std::atomic<uint64_t> submitted{}, completed{}, drains{}, capacityWaits{}, highWater{};
+    alignas(64) std::atomic<uint64_t> submitted{};
+    std::atomic<uint64_t> drains{}, capacityWaits{}, highWater{};
+    alignas(64) std::atomic<uint64_t> completed{};
     std::atomic<uint64_t> tinyBegins{}, tinyUploads{};
 };
 inline GsCpuFifoTotals gsCpuFifoTotals;
@@ -38,6 +42,9 @@ struct GsCpuFifoSession {
     std::recursive_mutex mutex;
     bool accepting{};
     bool tinyTransfers{};
+    uint8_t hostTransferDpsm{};
+    uint32_t hostTransferTotalPixels{};
+    uint32_t hostTransferCopiedPixels{};
     GsCpuDrawFifo* owner{};
     GsCpuDrawFifo* bindings{};
     std::atomic<unsigned> releasedBindings{};
@@ -47,8 +54,28 @@ struct GsCpuFifoSession {
 inline GsCpuFifoSession gsCpuFifoSession;
 struct GsFifoClut { GSTex0Reg tex; GSTexClutReg clut; };
 struct GsFifoTextureFlush {};
-struct GsFifoTinyBegin { GSTransferCommand transfer; };
-struct GsFifoTinyUpload { std::array<uint8_t,64> bytes; };
+struct GsFifoUploadBytes {
+    std::array<uint8_t,64> inlineBytes{};
+    const uint8_t* externalData = nullptr;
+    uint32_t length = 64;
+    const uint8_t* data() const noexcept { return externalData ? externalData : inlineBytes.data(); }
+    uint32_t size() const noexcept { return length; }
+    uint8_t& back() noexcept { return inlineBytes.back(); }
+    const uint8_t& back() const noexcept { return inlineBytes.back(); }
+    void fill(uint8_t value) noexcept {
+        inlineBytes.fill(value);
+        externalData = nullptr;
+        length = 64;
+    }
+};
+struct GsFifoTinyBegin {
+    GSTransferCommand transfer;
+    GsFifoTransferView expected{0,16};
+};
+struct GsFifoTinyUpload {
+    GsFifoUploadBytes bytes{};
+    GsFifoTransferView expected{3,0};
+};
 using GsFifoCommand = std::variant<GSPrimitiveBatch,GsFifoClut,GsFifoTextureFlush,GsFifoTinyBegin,GsFifoTinyUpload>;
 static_assert(sizeof(GsFifoCommand) == sizeof(std::variant<GSPrimitiveBatch,GsFifoClut,GsFifoTextureFlush>));
 static_assert(std::is_trivially_copyable_v<GsFifoCommand>);
@@ -66,44 +93,105 @@ inline bool gsTransferSourceAliases(const uint8_t* source, size_t size, const ui
     return a <= b ? b-a < size : a-b < vramSize;
 }
 
+struct alignas(64) GsCpuFifoBatchHooks {
+    std::atomic<void(*)(void*)> enter{nullptr};
+    std::atomic<void(*)(void*)> leave{nullptr};
+};
+inline GsCpuFifoBatchHooks gsCpuFifoBatchHooks;
+
 // Every queued command owns its data. The worker never takes a frontend lock.
 class GsCpuDrawFifo {
-    static constexpr size_t Capacity = 1024, Batch = 32;
+    static constexpr size_t Capacity = 16384, Batch = 32;
+    static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be a power of two");
     using Execute = void(*)(void*,const GsFifoCommand&);
     struct State {
         std::mutex mutex;
         std::condition_variable ready, progress;
         std::array<GsFifoCommand,Capacity> commands{};
-        uint64_t issued{},claimed{},completed{},drains{},capacityWaits{},highWater{};
+        std::array<std::vector<uint8_t>,Capacity> bulkPayloads{};
+        std::atomic<GsFifoTransferView> activeExpected{{3,0}};
+        alignas(64) std::atomic<uint64_t> issued{0};
+        uint64_t cachedCompleted{};
+        std::atomic<uint64_t> highWater{0};
+        alignas(64) std::atomic<uint64_t> completed{0};
+        uint64_t claimed{};
+        alignas(64) std::atomic<bool> workerSleeping{false};
+        std::atomic<uint32_t> progressWaiters{0};
+        std::atomic<bool> hasFailure{false};
+        std::atomic<bool> closing{false};
+        uint64_t drains{}, capacityWaits{};
         std::exception_ptr failure;
-        bool closing{};
         std::thread worker;
         void start(void* backend, Execute execute) {
             worker=std::thread([this,backend,execute] {
                 try {
-                    std::array<GsFifoCommand,Batch> batch;
+                    constexpr size_t Mask = Capacity - 1;
                     for (;;) {
-                        size_t count;
-                        {
+                        uint64_t avail = issued.load(std::memory_order_acquire);
+                        if (claimed == avail) {
                             std::unique_lock lock(mutex);
-                            ready.wait(lock,[&]{return closing || claimed<issued;});
-                            if (claimed==issued) return;
-                            count=size_t(std::min<uint64_t>(Batch, issued-claimed));
-                            for (size_t i=0;i<count;++i)
-                                batch[i]=commands[(claimed+i)%Capacity];
-                            claimed+=count;
+                            workerSleeping.store(true, std::memory_order_seq_cst);
+                            avail = issued.load(std::memory_order_seq_cst);
+                            if (claimed == avail) {
+                                if (closing.load(std::memory_order_acquire)) {
+                                    workerSleeping.store(false, std::memory_order_relaxed);
+                                    return;
+                                }
+                                ready.wait(lock, [&]{
+                                    return closing.load(std::memory_order_acquire) ||
+                                           claimed < issued.load(std::memory_order_acquire);
+                                });
+                                avail = issued.load(std::memory_order_acquire);
+                                if (claimed == avail) {
+                                    workerSleeping.store(false, std::memory_order_relaxed);
+                                    return;
+                                }
+                            }
+                            workerSleeping.store(false, std::memory_order_relaxed);
                         }
-                        for (size_t i=0;i<count;++i) execute(backend,batch[i]);
+                        const uint64_t batchStart = claimed;
+                        const size_t count = size_t(std::min<uint64_t>(Batch, avail - batchStart));
+                        claimed = batchStart + count;
+                        bool anyBulk = false;
                         {
+                            struct BatchScope {
+                                void* b;
+                                void (*leaveFn)(void*);
+                                ~BatchScope() { if (leaveFn) leaveFn(b); }
+                            };
+                            auto enterFn = gsCpuFifoBatchHooks.enter.load(std::memory_order_acquire);
+                            auto leaveFn = gsCpuFifoBatchHooks.leave.load(std::memory_order_acquire);
+                            if (enterFn && leaveFn) enterFn(backend);
+                            else leaveFn = nullptr;
+                            BatchScope scope{backend, leaveFn};
+                            for (size_t i = 0; i < count; ++i) {
+                                const auto& cmd = commands[size_t((batchStart + i) & Mask)];
+                                if (const auto* begin = std::get_if<GsFifoTinyBegin>(&cmd))
+                                    activeExpected.store(begin->expected, std::memory_order_relaxed);
+                                else if (const auto* upload = std::get_if<GsFifoTinyUpload>(&cmd)) {
+                                    activeExpected.store(upload->expected, std::memory_order_relaxed);
+                                    if (upload->bytes.externalData != nullptr) anyBulk = true;
+                                }
+                                execute(backend, cmd);
+                            }
+                        }
+                        if (anyBulk) {
+                            for (size_t i = 0; i < count; ++i) {
+                                auto& buf = bulkPayloads[size_t((batchStart + i) & Mask)];
+                                if (buf.capacity() > 4096u) std::vector<uint8_t>{}.swap(buf);
+                            }
+                        }
+                        completed.store(batchStart + count, std::memory_order_seq_cst);
+                        gsCpuFifoTotals.completed.fetch_add(count, std::memory_order_relaxed);
+                        if (progressWaiters.load(std::memory_order_seq_cst) > 0u) {
                             std::lock_guard lock(mutex);
-                            completed+=count;
-                            gsCpuFifoTotals.completed.fetch_add(count,std::memory_order_relaxed);
                             progress.notify_all();
                         }
                     }
                 } catch (...) {
                     std::lock_guard lock(mutex);
-                    failure=std::current_exception();
+                    failure = std::current_exception();
+                    hasFailure.store(true, std::memory_order_release);
                     progress.notify_all();
                 }
             });
@@ -111,7 +199,7 @@ class GsCpuDrawFifo {
         ~State() {
             {
                 std::lock_guard lock(mutex);
-                closing=true;
+                closing.store(true, std::memory_order_release);
                 ready.notify_one();
             }
             if (worker.joinable()) worker.join();
@@ -237,6 +325,9 @@ public:
         if (!start()) return false;
         gsCpuFifoSession.accepting=true;
         gsCpuFifoSession.tinyTransfers=scale==3 && tinyRequested();
+        gsCpuFifoSession.hostTransferDpsm=0;
+        gsCpuFifoSession.hostTransferTotalPixels=0;
+        gsCpuFifoSession.hostTransferCopiedPixels=0;
         gsCpuFifoSession.owner=nullptr;
         gsCpuFifoTotals.highWater.store(0,std::memory_order_relaxed);
         return true;
@@ -246,6 +337,9 @@ public:
         std::lock_guard lock(gsCpuFifoSession.mutex);
         gsCpuFifoSession.accepting=false;
         gsCpuFifoSession.tinyTransfers=false;
+        gsCpuFifoSession.hostTransferDpsm=0;
+        gsCpuFifoSession.hostTransferTotalPixels=0;
+        gsCpuFifoSession.hostTransferCopiedPixels=0;
         auto* previous=std::exchange(gsCpuFifoSession.owner,nullptr);
         // The worker never takes the session lock, or the frontend state/lifetime locks.
         // Draining before taking the capture mutex prevents an old draw reaching the next arm.
@@ -293,49 +387,175 @@ public:
             state=owned.get();
         }
         gsCpuFifoSession.owner=this;
-        std::unique_lock lock(state->mutex);
-        if (state->issued-state->completed==Capacity && !state->failure) {
-            ++state->capacityWaits;
-            gsCpuFifoTotals.capacityWaits.fetch_add(1,std::memory_order_relaxed);
-            constexpr std::array sites{Vif1FifoSite::CapacityDraw,Vif1FifoSite::CapacityClut,Vif1FifoSite::CapacityTexFlush,
-                                       Vif1FifoSite::CapacityBegin,Vif1FifoSite::CapacityUpload};
-            static_assert(sites.size()==std::variant_size_v<GsFifoCommand>);
-            const auto vifWait = Vif1WorkTime::fifoWait(sites[command.index()]);
-            state->progress.wait(lock,[&]{return state->failure || state->issued-state->completed<Capacity;});
+        const uint64_t curIssued = state->issued.load(std::memory_order_relaxed);
+        if (curIssued - state->cachedCompleted == Capacity) {
+            state->cachedCompleted = state->completed.load(std::memory_order_acquire);
+            if (curIssued - state->cachedCompleted == Capacity && !state->hasFailure.load(std::memory_order_acquire)) {
+                std::unique_lock lock(state->mutex);
+                state->progressWaiters.fetch_add(1, std::memory_order_seq_cst);
+                state->cachedCompleted = state->completed.load(std::memory_order_seq_cst);
+                if (curIssued - state->cachedCompleted == Capacity && !state->hasFailure.load(std::memory_order_acquire)) {
+                    ++state->capacityWaits;
+                    gsCpuFifoTotals.capacityWaits.fetch_add(1,std::memory_order_relaxed);
+                    constexpr std::array sites{Vif1FifoSite::CapacityDraw,Vif1FifoSite::CapacityClut,Vif1FifoSite::CapacityTexFlush,
+                                               Vif1FifoSite::CapacityBegin,Vif1FifoSite::CapacityUpload};
+                    static_assert(sites.size()==std::variant_size_v<GsFifoCommand>);
+                    const auto vifWait = Vif1WorkTime::fifoWait(sites[command.index()]);
+                    state->progress.wait(lock,[&]{
+                        return state->hasFailure.load(std::memory_order_acquire) ||
+                               curIssued - state->completed.load(std::memory_order_acquire) < Capacity;
+                    });
+                    state->cachedCompleted = state->completed.load(std::memory_order_acquire);
+                }
+                state->progressWaiters.fetch_sub(1, std::memory_order_relaxed);
+            }
         }
-        if (state->failure) std::rethrow_exception(state->failure);
-        const bool sleeping=state->claimed==state->issued;
-        state->commands[state->issued%Capacity]=command;
-        ++state->issued;
-        if (ticket) *ticket=state->issued;
+        if (state->hasFailure.load(std::memory_order_acquire)) {
+            std::lock_guard lock(state->mutex);
+            if (state->failure) std::rethrow_exception(state->failure);
+        }
+        state->commands[size_t(curIssued & (Capacity - 1))] = command;
+        const uint64_t nextIssued = curIssued + 1;
+        state->issued.store(nextIssued, std::memory_order_seq_cst);
+        if (ticket) *ticket = nextIssued;
         if (gsCpuFifoTotals.submitted.fetch_add(1,std::memory_order_relaxed)==0)
             std::fputs("[gs-cpu-worker] accepted first command\n",stderr);
-        state->highWater=std::max(state->highWater,state->issued-state->completed);
-        auto high=gsCpuFifoTotals.highWater.load(std::memory_order_relaxed);
-        const auto outstanding=state->issued-state->completed;
-        while (high<outstanding && !gsCpuFifoTotals.highWater.compare_exchange_weak(
-            high,outstanding,std::memory_order_relaxed)) {}
-        if (sleeping) state->ready.notify_one();
+        const auto outstanding = nextIssued - state->cachedCompleted;
+        const auto prevHigh = state->highWater.load(std::memory_order_relaxed);
+        if (outstanding > prevHigh) {
+            state->cachedCompleted = state->completed.load(std::memory_order_relaxed);
+            const auto exactOutstanding = nextIssued - state->cachedCompleted;
+            if (exactOutstanding > prevHigh) {
+                state->highWater.store(exactOutstanding, std::memory_order_relaxed);
+                auto high = gsCpuFifoTotals.highWater.load(std::memory_order_relaxed);
+                while (high < exactOutstanding && !gsCpuFifoTotals.highWater.compare_exchange_weak(
+                    high, exactOutstanding, std::memory_order_relaxed)) {}
+            }
+        }
+        if (state->workerSleeping.load(std::memory_order_seq_cst)) {
+            std::lock_guard lock(state->mutex);
+            state->ready.notify_one();
+        }
+        return true;
+    }
+    GsFifoTransferView currentExpectedTransfer(GsFifoTransferView fallback) const noexcept {
+        if (auto* state=published.load(std::memory_order_acquire))
+            return state->activeExpected.load(std::memory_order_relaxed);
+        return fallback;
+    }
+    bool submitUpload(void* backend,Execute execute,std::span<const uint8_t> payload,
+                      GsFifoTransferView expectedView,uint64_t* ticket=nullptr) {
+        std::unique_lock session(gsCpuFifoSession.mutex);
+        if (!backingAddress || boundObject!=backend || !gsCpuFifoSession.accepting ||
+            (gsCpuFifoSession.owner && gsCpuFifoSession.owner!=this))
+            return false;
+        auto* state=published.load(std::memory_order_acquire);
+        if (!state) {
+            std::lock_guard lock(creation);
+            if (unavailable) return false;
+            if (!owned) {
+                try {
+                    auto next=std::make_unique<State>();
+                    next->start(backend,execute);
+                    owned=std::move(next);
+                } catch (const std::system_error&) { unavailable=true;return false; }
+                catch (const std::bad_alloc&) { unavailable=true;return false; }
+                published.store(owned.get(),std::memory_order_release);
+            }
+            state=owned.get();
+        }
+        gsCpuFifoSession.owner=this;
+        const uint64_t curIssued = state->issued.load(std::memory_order_relaxed);
+        if (curIssued - state->cachedCompleted == Capacity) {
+            state->cachedCompleted = state->completed.load(std::memory_order_acquire);
+            if (curIssued - state->cachedCompleted == Capacity && !state->hasFailure.load(std::memory_order_acquire)) {
+                std::unique_lock lock(state->mutex);
+                state->progressWaiters.fetch_add(1, std::memory_order_seq_cst);
+                state->cachedCompleted = state->completed.load(std::memory_order_seq_cst);
+                if (curIssued - state->cachedCompleted == Capacity && !state->hasFailure.load(std::memory_order_acquire)) {
+                    ++state->capacityWaits;
+                    gsCpuFifoTotals.capacityWaits.fetch_add(1,std::memory_order_relaxed);
+                    const auto vifWait = Vif1WorkTime::fifoWait(Vif1FifoSite::CapacityUpload);
+                    state->progress.wait(lock,[&]{
+                        return state->hasFailure.load(std::memory_order_acquire) ||
+                               curIssued - state->completed.load(std::memory_order_acquire) < Capacity;
+                    });
+                    state->cachedCompleted = state->completed.load(std::memory_order_acquire);
+                }
+                state->progressWaiters.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+        if (state->hasFailure.load(std::memory_order_acquire)) {
+            std::lock_guard lock(state->mutex);
+            if (state->failure) std::rethrow_exception(state->failure);
+        }
+        const size_t slot=size_t(curIssued & (Capacity - 1));
+        GsFifoTinyUpload cmd{};
+        cmd.expected=expectedView;
+        cmd.bytes.length=static_cast<uint32_t>(payload.size());
+        if (payload.size()<=cmd.bytes.inlineBytes.size()) {
+            if (!payload.empty()) std::memcpy(cmd.bytes.inlineBytes.data(),payload.data(),payload.size());
+            cmd.bytes.externalData=nullptr;
+        } else {
+            auto& buf=state->bulkPayloads[slot];
+            buf.assign(payload.begin(),payload.end());
+            cmd.bytes.externalData=buf.data();
+        }
+        state->commands[slot]=cmd;
+        const uint64_t nextIssued = curIssued + 1;
+        state->issued.store(nextIssued, std::memory_order_seq_cst);
+        if (ticket) *ticket = nextIssued;
+        if (gsCpuFifoTotals.submitted.fetch_add(1,std::memory_order_relaxed)==0)
+            std::fputs("[gs-cpu-worker] accepted first command\n",stderr);
+        const auto outstanding = nextIssued - state->cachedCompleted;
+        const auto prevHigh = state->highWater.load(std::memory_order_relaxed);
+        if (outstanding > prevHigh) {
+            state->cachedCompleted = state->completed.load(std::memory_order_relaxed);
+            const auto exactOutstanding = nextIssued - state->cachedCompleted;
+            if (exactOutstanding > prevHigh) {
+                state->highWater.store(exactOutstanding, std::memory_order_relaxed);
+                auto high = gsCpuFifoTotals.highWater.load(std::memory_order_relaxed);
+                while (high < exactOutstanding && !gsCpuFifoTotals.highWater.compare_exchange_weak(
+                    high, exactOutstanding, std::memory_order_relaxed)) {}
+            }
+        }
+        if (state->workerSleeping.load(std::memory_order_seq_cst)) {
+            std::lock_guard lock(state->mutex);
+            state->ready.notify_one();
+        }
         return true;
     }
     void drain(Vif1FifoSite site=Vif1FifoSite::Other,uint64_t through=UINT64_MAX) const {
         auto* state=published.load(std::memory_order_acquire);
         if (!state) return;
-        std::unique_lock lock(state->mutex);
-        const auto target=through==UINT64_MAX ? state->issued : through;
-        if (state->completed<target && !state->failure) {
-            ++state->drains;
-            gsCpuFifoTotals.drains.fetch_add(1,std::memory_order_relaxed);
-            const auto vifWait = Vif1WorkTime::fifoWait(site);
-            state->progress.wait(lock,[&]{return state->failure || state->completed>=target;});
+        const auto target=through==UINT64_MAX ? state->issued.load(std::memory_order_acquire) : through;
+        if (state->completed.load(std::memory_order_acquire) < target && !state->hasFailure.load(std::memory_order_acquire)) {
+            std::unique_lock lock(state->mutex);
+            state->progressWaiters.fetch_add(1, std::memory_order_seq_cst);
+            if (state->completed.load(std::memory_order_seq_cst) < target && !state->hasFailure.load(std::memory_order_acquire)) {
+                ++state->drains;
+                gsCpuFifoTotals.drains.fetch_add(1,std::memory_order_relaxed);
+                const auto vifWait = Vif1WorkTime::fifoWait(site);
+                state->progress.wait(lock,[&]{
+                    return state->hasFailure.load(std::memory_order_acquire) ||
+                           state->completed.load(std::memory_order_acquire) >= target;
+                });
+            }
+            state->progressWaiters.fetch_sub(1, std::memory_order_relaxed);
         }
-        if (state->failure) std::rethrow_exception(state->failure);
+        if (state->hasFailure.load(std::memory_order_acquire)) {
+            std::lock_guard lock(state->mutex);
+            if (state->failure) std::rethrow_exception(state->failure);
+        }
     }
     Stats stats() const {
         auto* state=published.load(std::memory_order_acquire);
         if (!state) return {};
         std::lock_guard lock(state->mutex);
-        return {state->issued,state->completed,state->drains,state->capacityWaits,state->highWater};
+        return {state->issued.load(std::memory_order_relaxed),
+                state->completed.load(std::memory_order_relaxed),
+                state->drains,state->capacityWaits,
+                state->highWater.load(std::memory_order_relaxed)};
     }
 };
 }

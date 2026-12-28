@@ -1,4 +1,5 @@
 #pragma once
+#include "../runner/dma_trace.h"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -89,9 +90,10 @@ public:
                 memory.write32(0x1f801574, icr);
                 memory.setInterruptStatus(memory.interruptStatus() | 8u);
                 active = false;
-                std::cerr << "[strict-sif0-complete] source_bytes=" << bytes << " tags=" << tags
-                          << " madr=0x" << std::hex << memory.read32(0x1f801520)
-                          << " icr2=0x" << icr << std::dec << '\n';
+                if (drakengard::dmaTraceEnabled())
+                    std::cerr << "[strict-sif0-complete] source_bytes=" << bytes << " tags=" << tags
+                              << " madr=0x" << std::hex << memory.read32(0x1f801520)
+                              << " icr2=0x" << icr << std::dec << '\n';
                 return;
             }
         }

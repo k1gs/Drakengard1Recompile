@@ -54,7 +54,7 @@ public:
         cdvd.bindCardAuth(*cardAuth);
 #endif
     }
-    void configureRuntimeBudget(uint32_t limit) { state.budget.configureRuntimeLimit(limit); }
+    void configureRuntimeBudget(uint64_t limit) { state.budget.configureRuntimeLimit(limit); }
     void publishPadInput(const VirtualPadInput& input) { sio2.publishInput(input); }
     void videoEvent(bool start) {
         if (!state.budget.inRuntime()) return;
