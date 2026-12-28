@@ -262,7 +262,7 @@ public:
                     auto& dstDraw = gpuDraws[gpuOffsets[end]];
                     dstDraw.colorSource = targets.items[*producer].texture;
                     dstDraw.colorSourcePage = plan.surfaces[*producer].frame.fbp;
-                    if (nativeWide && index == 0 && dstDraw.colorSourcePage == 80u) {
+                    if (index == 0 && dstDraw.colorSourcePage == 80u) {
                         auto& batch = dstDraw.batch;
                         if (batch.state.prim.type == GS_PRIM_SPRITE && batch.state.prim.fst &&
                             batch.vertexCount == 2 &&

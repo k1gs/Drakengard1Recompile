@@ -30,7 +30,12 @@ inline bool drawGsCt32DecalSprite(const GSPrimitiveBatch& batch, GsSpriteSpan co
     const unsigned maskX = state.textureWidth - 1, maskY = state.textureHeight - 1;
     const unsigned frameBase = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
     const unsigned frameWidth = std::max(ctx.frame.fbw, 1u);
-    const float sourceTop = float(v0.v >> 4), sourceHeight = float(v1.v >> 4) - sourceTop;
+    const bool normalizeOddField =
+        ctx.frame.fbp == 0u && ctx.frame.fbw == 10u &&
+        tex.tbp0 == 80u * 32u && tex.tbw == 10u &&
+        rows.length == 256 && v0.v == 24 && v1.v == 24 + 480 * 16;
+    const float sourceTop = normalizeOddField ? 0.0f : float(v0.v >> 4);
+    const float sourceHeight = normalizeOddField ? 480.0f : (float(v1.v >> 4) - sourceTop);
     constexpr unsigned pageMask = GSMem::TexturePageCache::kPageSize - 1;
     const uint32_t vertexAlpha = uint32_t(v1.a) << 24;
     const auto read = [](const uint8_t* pointer) {

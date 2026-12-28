@@ -349,6 +349,10 @@ drakengard_replace_pinned(graphics_clut_measured
             return result;]=]
     "GS composite scanout selection")
 drakengard_replace_pinned(graphics_clut_measured
+    "            if (fieldMode)\n                applyFieldPresentation(result.pixels, result.width, result.height, oddField);"
+    "            if (fieldMode)\n                applyFieldPresentation(result.pixels, result.width, result.height, false);"
+    "GS composite progressive field alignment")
+drakengard_replace_pinned(graphics_clut_measured
     [=[    GSFrameReg selected = displayFrame;
     if (!copySource(displayFrame, origin, result.width, result.height, true, false, selected, result.pixels, result.usedPreferred))
         return {};
@@ -373,7 +377,7 @@ drakengard_replace_pinned(graphics_clut_measured
         if (!copySource(displayFrame, origin, result.width, result.height, true, false, selected, result.pixels, result.usedPreferred))
             return {};
         if (fieldMode)
-            applyFieldPresentation(result.pixels, result.width, result.height, oddField);
+            applyFieldPresentation(result.pixels, result.width, result.height, false);
         normalizePresentationAlpha(result.pixels, result.width, result.height);
         result.displayFbp = displayFrame.fbp;
         result.sourceFbp = selected.fbp;
@@ -776,7 +780,9 @@ drakengard_replace_pinned(graphics_clut_measured
                 fastClut, m_vram, m_texturePageCache, writePageTexel)) return;
         const bool fastMenuWrite = !drakengard::gsFragmentProbe &&
             ctx.frame.psm == GS_PSM_CT32 && ctx.frame.fbmsk == 0u && (ctx.fba & 1u) == 0u &&
-            ctx.zbuf.zmask && ctx.test == (3u << 16) && !state.prim.fge && !state.pabe &&
+            ctx.zbuf.zmask &&
+            (ctx.test == (3u << 16) || ctx.test == 0u || ctx.test == ((3u << 16) | 3u)) &&
+            !state.prim.fge && !state.pabe &&
             (state.scanmsk & 3u) == 0u;
         const bool menuAbe = state.prim.abe;
         const bool menuClamp = (state.colclamp & 1u) != 0u;

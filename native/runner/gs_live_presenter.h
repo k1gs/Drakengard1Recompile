@@ -120,7 +120,10 @@ public:
             if (scanout.kind != GsReplayScanout::Kind::Direct ||
                 !scanout.width || scanout.width > 640 || !scanout.readHeight || scanout.readHeight > 512)
                 throw std::invalid_argument("Unsupported GS scanout");
-            const bool wide = cpuAspect == GamePictureAspect::Wide16x9;
+            const bool wide = cpuAspect == GamePictureAspect::Wide16x9 ||
+                              (lastWasWide && nonWideStreak < 30u &&
+                               scanout.width == 640u && scanout.displayHeight == 511u &&
+                               (scanout.smode2 & 3u) == 3u);
             const auto format = wide ? GamePictureAspect::Wide16x9 : GamePictureAspect::Pal4x3;
             const auto width = int(scanout.width) * scale;
             const auto height = wide ? width / 16 * 9 : int(scanout.readHeight) * scale;
@@ -174,7 +177,7 @@ public:
             activeRows = rows;
             hdAspect = format;
             consecutiveRejects = 0;
-            if (cpuAspect == GamePictureAspect::Wide16x9) {
+            if (wide) {
                 if (!lastWasWide) wideWarmupFrames = 0;
                 ++wideWarmupFrames;
                 lastWasWide = true;
@@ -183,10 +186,10 @@ public:
                 lastWasWide = false;
             }
             // Engage GPU-primary CPU-draw skipping on 3D widescreen frames after a
-            // 30-frame warmup so CPU VRAM is never frozen at pitch-black fade-in frame 1.
+            // short warmup so CPU VRAM is never frozen at pitch-black fade-in frame 1.
             // Host-to-local colorUploads still execute on CPU VRAM and GPU replay.
             const bool allowGpuPrimary = wide && frame->draws.size() >= 2000u &&
-                                         wideWarmupFrames >= 30u;
+                                         wideWarmupFrames >= 12u;
             lastColorUploads = frame->colorUploads.size();
             gsGpuPrimaryArmed.store(allowGpuPrimary, std::memory_order_release);
         } catch (const std::exception& error) {

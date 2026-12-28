@@ -397,9 +397,11 @@ inline GsReplayPlan planGsReplay(const GsReplayFrame& frame, int scale = 2) {
         previousUploadDraw = upload.beforeDraw;
         std::optional<std::size_t> target;
         for (std::size_t j = 0; j < plan.surfaces.size(); ++j) {
-            const auto& surface = plan.surfaces[j];
+            auto& surface = plan.surfaces[j];
             if (surface.sampledFromCpu) continue;
-            for (std::size_t pixel = upload.firstPixel, end = pixel + count; pixel < end;) {
+            bool fallbackAux = false;
+            std::optional<std::size_t> matched;
+            for (std::size_t pixel = upload.firstPixel, end = pixel + count; pixel < end && !fallbackAux;) {
                 const unsigned x = transfer.trxpos.dsax + unsigned(pixel % rowWidth);
                 const unsigned y = transfer.trxpos.dsay + unsigned(pixel / rowWidth);
                 const auto length = std::min<std::size_t>(end - pixel, rowWidth - pixel % rowWidth);
@@ -407,17 +409,27 @@ inline GsReplayPlan planGsReplay(const GsReplayFrame& frame, int scale = 2) {
                 const unsigned last = first + (x % 64 + unsigned(length) - 1) / 64;
                 for (unsigned p = first; p <= last + (dst.dbp % GSMem::BLOCKS_PER_PAGE != 0); ++p) {
                     const unsigned page = p % pages;
-                    if (surface.depth && page >= surface.depth->zbp && page < surface.depthEnd())
+                    const bool canFallbackAux = j != 0 && (surface.frame.fbw < 8u || !frame.cpuDrawsSkipped);
+                    if (surface.depth && page >= surface.depth->zbp && page < surface.depthEnd()) {
+                        if (canFallbackAux) { fallbackAux = true; break; }
                         throw std::invalid_argument("GS color upload overlaps depth page " + std::to_string(page));
+                    }
                     if (page < surface.frame.fbp || page >= surface.colorEnd()) continue;
                     if (dst.dbp != surface.frame.fbp * GSMem::BLOCKS_PER_PAGE || stride != surface.frame.fbw ||
-                        x + length > surface.width() || y >= surface.height || (target && *target != j))
+                        x + length > surface.width() || y >= surface.height || (target && *target != j)) {
+                        if (canFallbackAux) { fallbackAux = true; break; }
                         throw std::invalid_argument("GS color upload uses an incompatible layout at page " + std::to_string(page) +
                             " (DBP=" + std::to_string(dst.dbp) + ", DBW=" + std::to_string(stride) + ")");
-                    target = j;
+                    }
+                    matched = j;
                 }
                 pixel += length;
             }
+            if (fallbackAux) {
+                surface.sampledFromCpu = true;
+                continue;
+            }
+            if (matched) target = *matched;
         }
         if (target) {
             const auto& surface = plan.surfaces[*target];

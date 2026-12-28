@@ -19,10 +19,12 @@ inline bool drawGsCt32Z16sClear(const GSPrimitiveBatch& batch, int left, int top
                                 uint32_t color, uint32_t z, uint8_t* vram) noexcept {
     const auto& state = batch.state;
     const auto& ctx = state.context;
+    const bool noopTest = ctx.test == (3u << 16) ||
+                          (ctx.zbuf.zmask && (ctx.test == 0u || ctx.test == ((3u << 16) | 3u)));
     if (batch.vertexCount != 2 || state.prim.type != GS_PRIM_SPRITE || state.prim.tme ||
-        state.prim.fge || state.prim.aa1 || state.prim.iip || (state.scanmsk & 3u) ||
+        state.prim.fge || state.prim.aa1 || (state.scanmsk & 3u) ||
         ctx.frame.psm != GS_PSM_CT32 || (ctx.fba & 1u) ||
-        ctx.test != (3u << 16) ||
+        !noopTest ||
         ctx.scissor.x0 > ctx.scissor.x1 || ctx.scissor.y0 > ctx.scissor.y1) return false;
 
     const uint32_t stride = std::max<uint32_t>(ctx.frame.fbw, 1u);
@@ -72,6 +74,16 @@ inline bool drawGsCt32Z16sClear(const GSPrimitiveBatch& batch, int left, int top
         const uint8_t sa = static_cast<uint8_t>((color >> 24u) & 0xFFu);
         const bool clampColor = (state.colclamp & 1u) != 0u;
         const uint8_t alphaMode = static_cast<uint8_t>(ctx.alpha & 0xFFu);
+        if (alphaMode == 0x44u && fbmsk == 0u) {
+            for (int y = top; y <= bottom; ++y) {
+                for (int x = left; x <= right; ++x) {
+                    uint8_t* dst = vram + fastAddressByteC32(frameBase, stride, uint32_t(x), uint32_t(y));
+                    blendGsCt32SourceAlpha(dst, sr, sg, sb, sa, clampColor);
+                    dst[3] = sa;
+                }
+            }
+            return true;
+        }
         const uint8_t asel = alphaMode & 3u, bsel = (alphaMode >> 2u) & 3u;
         const uint8_t csel = (alphaMode >> 4u) & 3u, dsel = (alphaMode >> 6u) & 3u;
         const uint8_t fix = static_cast<uint8_t>((ctx.alpha >> 32u) & 0xFFu);
