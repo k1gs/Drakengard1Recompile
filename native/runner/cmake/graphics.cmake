@@ -927,6 +927,158 @@ drakengard_replace_pinned(frontend_source
     "GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const\n{\n    GSPrimitiveBatch batch{};"
     "GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const\n{\n    GSPrimitiveBatch batch;"
     "avoid redundant zero-fill of GSPrimitiveBatch before full initialization")
+drakengard_replace_pinned(frontend_source
+    [=[        if (flg == GIF_FMT_PACKED)
+        {
+            for (uint32_t loop = 0; loop < nloop; ++loop)
+            {
+                for (uint32_t r = 0; r < nreg; ++r)
+                {
+                    if (offset + 16 > sizeBytes)
+                        return;
+                    uint64_t lo = loadLE64(data + offset);
+                    uint64_t hi = loadLE64(data + offset + 8);
+                    offset += 16;
+                    if (drakengard::gsMetricEnvPath) drakengard::gsCurrentGifDataOffset=offset-16u;
+                    writeRegisterPacked(regs[r], lo, hi);
+                }
+            }
+        }]=]
+    [=[        if (flg == GIF_FMT_PACKED)
+        {
+            if (nreg == 3u && nloop >= 2u && !drakengard::gsMetricEnvPath && m_debugHistoryPaused &&
+                regs[0] == 0x02u && regs[1] == 0x01u && (regs[2] == 0x04u || regs[2] == 0x05u) &&
+                (m_prim.type == GS_PRIM_TRISTRIP || m_prim.type == GS_PRIM_TRIANGLE || m_prim.type == GS_PRIM_TRIFAN) &&
+                static_cast<uint64_t>(offset) + static_cast<uint64_t>(nloop) * 48ull <= sizeBytes)
+            {
+                const bool hasFog = (regs[2] == 0x04u);
+                const bool ownsPic = drakengard::ownsGamePicture(this);
+                auto* cpuBackend = dynamic_cast<GSCpuBackend*>(m_backend.get());
+                GSPrimitiveBatch batch;
+                batch.vertexCount = 3u;
+                batch.state.context = m_ctx[m_prim.ctxt ? 1 : 0];
+                batch.state.prim = m_prim;
+                batch.state.texa = m_texa;
+                batch.state.texclut = m_texclut;
+                batch.state.pabe = m_pabe;
+                batch.state.scanmsk = m_scanmsk;
+                batch.state.dimx = m_dimx;
+                batch.state.dthe = m_dthe;
+                batch.state.colclamp = m_colclamp;
+                batch.state.fogR = m_fogR;
+                batch.state.fogG = m_fogG;
+                batch.state.fogB = m_fogB;
+                batch.state.textureWidth = static_cast<uint16_t>(1u << std::min<uint32_t>(batch.state.context.tex0.tw, 10u));
+                batch.state.textureHeight = static_cast<uint16_t>(1u << std::min<uint32_t>(batch.state.context.tex0.th, 10u));
+                const uint64_t tex1 = batch.state.context.tex1;
+                const uint8_t mmag = static_cast<uint8_t>((tex1 >> 5u) & 0x1u);
+                const uint8_t mmin = static_cast<uint8_t>((tex1 >> 6u) & 0x7u);
+                batch.state.linearFilter = mmag != 0u || mmin == 1u || (mmin & 0x4u) != 0u;
+
+                drakengard::GsCpuDrawFifo::PacketScope pktScope(
+                    (cpuBackend && cpuBackend->CanQueueCpuCommand()) ? &cpuBackend->m_drawFifo : nullptr,
+                    cpuBackend);
+                const uint8_t* ptr = data + offset;
+                offset += nloop * 48u;
+                for (uint32_t loop = 0u; loop < nloop; ++loop, ptr += 48u)
+                {
+                    uint32_t sBits, tBits, qBits;
+                    std::memcpy(&sBits, ptr + 0u, 4u);
+                    std::memcpy(&tBits, ptr + 4u, 4u);
+                    std::memcpy(&qBits, ptr + 8u, 4u);
+                    float s, t, q;
+                    std::memcpy(&s, &sBits, 4u);
+                    std::memcpy(&t, &tBits, 4u);
+                    std::memcpy(&q, &qBits, 4u);
+                    if (q == 0.0f) q = 1.0f;
+
+                    const uint64_t rgbaLo = loadLE64(ptr + 16u);
+                    const uint64_t rgbaHi = loadLE64(ptr + 24u);
+                    const uint8_t rCol = static_cast<uint8_t>(rgbaLo & 0xFFu);
+                    const uint8_t gCol = static_cast<uint8_t>((rgbaLo >> 32u) & 0xFFu);
+                    const uint8_t bCol = static_cast<uint8_t>(rgbaHi & 0xFFu);
+                    const uint8_t aCol = static_cast<uint8_t>((rgbaHi >> 32u) & 0xFFu);
+
+                    const uint64_t xyzLo = loadLE64(ptr + 32u);
+                    const uint64_t xyzHi = loadLE64(ptr + 40u);
+                    const uint16_t vx = static_cast<uint16_t>(xyzLo & 0xFFFFu);
+                    const uint16_t vy = static_cast<uint16_t>((xyzLo >> 32u) & 0xFFFFu);
+                    const uint32_t vz = hasFog ? static_cast<uint32_t>((xyzHi >> 4u) & 0xFFFFFFu)
+                                               : static_cast<uint32_t>(xyzHi & 0xFFFFFFFFu);
+                    const uint8_t vfog = hasFog ? static_cast<uint8_t>((xyzHi >> 36u) & 0xFFu) : m_curFog;
+                    const bool drawing = ((xyzHi >> 47u) & 1u) == 0u;
+
+                    m_curS = s; m_curT = t; m_curQ = q;
+                    m_curR = rCol; m_curG = gCol; m_curB = bCol; m_curA = aCol;
+
+                    GSVertex& vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
+                    vtx.x = static_cast<float>(vx) * (1.0f / 16.0f);
+                    vtx.y = static_cast<float>(vy) * (1.0f / 16.0f);
+                    vtx.z = static_cast<float>(vz);
+                    vtx.r = rCol; vtx.g = gCol; vtx.b = bCol; vtx.a = aCol;
+                    vtx.q = q; vtx.s = s; vtx.t = t;
+                    vtx.u = m_curU; vtx.v = m_curV;
+                    vtx.fog = vfog;
+
+                    ++m_vtxCount;
+                    ++m_vtxIndex;
+                    if (m_vtxCount < 3) continue;
+
+                    if (drawing && m_backend)
+                    {
+                        batch.vertices[0] = m_vtxQueue[0];
+                        batch.vertices[1] = m_vtxQueue[1];
+                        batch.vertices[2] = m_vtxQueue[2];
+                        if (pktScope.isActive())
+                        {
+                            if (!cpuBackend->SubmitInPacket(batch))
+                            {
+                                pktScope.releaseEarly();
+                                m_backend->Submit(batch);
+                            }
+                        }
+                        else
+                        {
+                            m_backend->Submit(batch);
+                        }
+                        if (ownsPic) drakengard::observeGsFieldDraw(batch);
+                    }
+
+                    if (m_prim.type == GS_PRIM_TRISTRIP)
+                    {
+                        m_vtxQueue[0] = m_vtxQueue[1];
+                        m_vtxQueue[1] = m_vtxQueue[2];
+                        m_vtxCount = 2;
+                    }
+                    else if (m_prim.type == GS_PRIM_TRIANGLE)
+                    {
+                        m_vtxCount = 0;
+                    }
+                    else
+                    {
+                        m_vtxQueue[1] = m_vtxQueue[2];
+                        m_vtxCount = 2;
+                    }
+                }
+            }
+            else
+            {
+                for (uint32_t loop = 0; loop < nloop; ++loop)
+                {
+                    for (uint32_t r = 0; r < nreg; ++r)
+                    {
+                        if (offset + 16 > sizeBytes)
+                            return;
+                        uint64_t lo = loadLE64(data + offset);
+                        uint64_t hi = loadLE64(data + offset + 8);
+                        offset += 16;
+                        if (drakengard::gsMetricEnvPath) drakengard::gsCurrentGifDataOffset=offset-16u;
+                        writeRegisterPacked(regs[r], lo, hi);
+                    }
+                }
+            }
+        }]=]
+    "specialized GIF_FMT_PACKED ST+RGBAQ+XYZF2/XYZ2 triangle strip fast path")
 set(frontend_file "${CMAKE_BINARY_DIR}/private_sampled_GsFrontend.cpp")
 foreach(gs_fence IN ITEMS Finish Signal Label)
     string(TOUPPER "${gs_fence}" gs_fence_name)

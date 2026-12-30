@@ -219,6 +219,8 @@ class GsCpuDrawFifo {
     mutable std::mutex creation;
     mutable std::unique_ptr<State> owned;
     mutable std::atomic<State*> published{};
+    State* packetScopeState{};
+    uint64_t packetLocalIssued{};
     bool unavailable{};
     GsCpuDrawFifo* nextBinding{};
     void* boundObject{};
@@ -516,7 +518,80 @@ public:
         }
         return true;
     }
+    void flushPacketScope() noexcept {
+        if (!packetScopeState) return;
+        State* state = packetScopeState;
+        const uint64_t nextIssued = packetLocalIssued;
+        if (nextIssued > state->issued.load(std::memory_order_relaxed)) {
+            state->issued.store(nextIssued, std::memory_order_seq_cst);
+            if (nextIssued - state->flushedSubmitted >= 256u) {
+                gsCpuFifoTotals.submitted.fetch_add(nextIssued - state->flushedSubmitted, std::memory_order_relaxed);
+                state->flushedSubmitted = nextIssued;
+            }
+            const auto outstanding = nextIssued - state->cachedCompleted;
+            const auto prevHigh = state->highWater.load(std::memory_order_relaxed);
+            if (outstanding > prevHigh) {
+                state->cachedCompleted = state->completed.load(std::memory_order_relaxed);
+                const auto exactOutstanding = nextIssued - state->cachedCompleted;
+                if (exactOutstanding > prevHigh) {
+                    state->highWater.store(exactOutstanding, std::memory_order_relaxed);
+                    auto high = gsCpuFifoTotals.highWater.load(std::memory_order_relaxed);
+                    while (high < exactOutstanding && !gsCpuFifoTotals.highWater.compare_exchange_weak(
+                        high, exactOutstanding, std::memory_order_relaxed)) {}
+                }
+            }
+            if (state->workerSleeping.load(std::memory_order_seq_cst)) {
+                std::lock_guard lock(state->mutex);
+                state->ready.notify_one();
+            }
+        }
+    }
+    class PacketScope {
+        GsCpuDrawFifo* fifo{};
+        bool active{};
+    public:
+        PacketScope(GsCpuDrawFifo* f, void* backend) noexcept : fifo(f) {
+            if (!fifo || fifo->packetScopeState) return;
+            const uint32_t g = gsCpuFifoSession.fastGate.fetch_add(1u, std::memory_order_acquire);
+            if ((g & 0x80000000u) == 0u && fifo->backingAddress && fifo->boundObject == backend &&
+                gsCpuFifoSession.owner == fifo) {
+                auto* state = fifo->published.load(std::memory_order_relaxed);
+                if (state && !state->hasFailure.load(std::memory_order_relaxed)) {
+                    fifo->packetScopeState = state;
+                    fifo->packetLocalIssued = state->issued.load(std::memory_order_relaxed);
+                    active = true;
+                    return;
+                }
+            }
+            gsCpuFifoSession.fastGate.fetch_sub(1u, std::memory_order_release);
+        }
+        bool isActive() const noexcept { return active; }
+        void releaseEarly() noexcept {
+            if (!active) return;
+            fifo->flushPacketScope();
+            fifo->packetScopeState = nullptr;
+            gsCpuFifoSession.fastGate.fetch_sub(1u, std::memory_order_release);
+            active = false;
+        }
+        ~PacketScope() { releaseEarly(); }
+        PacketScope(const PacketScope&) = delete;
+        PacketScope& operator=(const PacketScope&) = delete;
+    };
+    bool submitBatchInPacket(const GSPrimitiveBatch& batch) noexcept {
+        State* state = packetScopeState;
+        if (!state) return false;
+        const uint64_t curIssued = packetLocalIssued;
+        if (curIssued - state->cachedCompleted >= Capacity) {
+            state->cachedCompleted = state->completed.load(std::memory_order_acquire);
+            if (curIssued - state->cachedCompleted >= Capacity) return false;
+        }
+        state->commands[size_t(curIssued & (Capacity - 1))].emplace<GSPrimitiveBatch>(batch);
+        packetLocalIssued = curIssued + 1u;
+        if ((packetLocalIssued & 63u) == 0u) flushPacketScope();
+        return true;
+    }
     bool submitBatch(void* backend, Execute execute, const GSPrimitiveBatch& batch, uint64_t* ticket=nullptr) {
+        if (packetScopeState && !ticket && submitBatchInPacket(batch)) return true;
         return submitImpl(backend, execute, [&](GsFifoCommand& dst) { dst.emplace<GSPrimitiveBatch>(batch); }, ticket, 0u);
     }
     bool submit(void* backend,Execute execute,const GsFifoCommand& command,uint64_t* ticket=nullptr) {

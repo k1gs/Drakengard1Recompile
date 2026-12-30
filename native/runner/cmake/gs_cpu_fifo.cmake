@@ -9,7 +9,13 @@ function(drakengard_fifo_declaration variable header)
     void BindCpuFrontend(const void* frontend,bool released=false) { m_drawFifo.setFrontend(frontend,released); }
     void DrainCpuCommands(drakengard::Vif1FifoSite site=drakengard::Vif1FifoSite::Other) const { m_drawFifo.drain(site); }
     drakengard::GsFifoTransferView GetHistoryTransfer() const;
-    drakengard::GsCpuDrawFifo::Stats CpuFifoStats() const { return m_drawFifo.stats(); }]=] "GS CPU ordering interface")
+    drakengard::GsCpuDrawFifo::Stats CpuFifoStats() const { return m_drawFifo.stats(); }
+    drakengard::GsCpuDrawFifo::PacketScope BeginDrawPacketScope() noexcept {
+        return drakengard::GsCpuDrawFifo::PacketScope(CanQueueCpuCommand() ? &m_drawFifo : nullptr, this);
+    }
+    bool SubmitInPacket(const GSPrimitiveBatch& batch) noexcept {
+        return m_drawFifo.submitBatchInPacket(batch);
+    }]=] "GS CPU ordering interface")
     drakengard_replace_pinned(src "    drakengard::GsCpuRowsOwner m_cpuRows;" [=[    drakengard::GsCpuRowsOwner m_cpuRows;
     std::atomic<drakengard::GsFifoTransferView> m_historyTransfer{{3,0}};
     drakengard::GsCpuDrawFifo m_drawFifo;
