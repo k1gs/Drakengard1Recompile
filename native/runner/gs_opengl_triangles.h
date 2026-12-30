@@ -752,6 +752,7 @@ private:
         bool rgbMask{true};
         bool alphaMask{true};
         bool depthMask{false};
+        uint8_t hwBlendMode{0};
         GLuint texId{};
         GLuint colorSrcId{};
         bool readsDst{false};
@@ -817,9 +818,12 @@ private:
                 if (absDet < 0.001f) continue;
                 const int bboxArea = (right - left) * (bottom - top);
                 if (bboxArea >= 1024) {
-                    const float e0 = std::hypot(b.x - c.x, b.y - c.y);
-                    const float e1 = std::hypot(c.x - a.x, c.y - a.y);
-                    const float e2 = std::hypot(a.x - b.x, a.y - b.y);
+                    const float d0x = b.x - c.x, d0y = b.y - c.y;
+                    const float d1x = c.x - a.x, d1y = c.y - a.y;
+                    const float d2x = a.x - b.x, d2y = a.y - b.y;
+                    const float e0 = std::sqrt(d0x * d0x + d0y * d0y);
+                    const float e1 = std::sqrt(d1x * d1x + d1y * d1y);
+                    const float e2 = std::sqrt(d2x * d2x + d2y * d2y);
                     const float minAlt = absDet / std::max({e0, e1, e2, 1.0f});
                     useTriGeom = minAlt >= 4.0f;
                 }
@@ -871,10 +875,18 @@ private:
                 emitPass1 = true;
             } else {
                 bool anyPass = false, anyFail = false;
-                for (int val = alphaMin; val <= alphaMax; ++val) {
-                    if (passesAlphaTestCpu(val, alphaReference, alphaComparison)) anyPass = true;
-                    else anyFail = true;
-                    if (anyPass && anyFail) break;
+                switch (alphaComparison) {
+                case 0: anyPass = false; anyFail = true; break;
+                case 1: anyPass = true; anyFail = false; break;
+                case 2: anyPass = alphaMin < alphaReference; anyFail = alphaMax >= alphaReference; break;
+                case 3: anyPass = alphaMin <= alphaReference; anyFail = alphaMax > alphaReference; break;
+                case 4: anyPass = (alphaMin <= alphaReference && alphaReference <= alphaMax);
+                        anyFail = (alphaMin != alphaReference || alphaMax != alphaReference); break;
+                case 5: anyPass = alphaMax >= alphaReference; anyFail = alphaMin < alphaReference; break;
+                case 6: anyPass = alphaMax > alphaReference; anyFail = alphaMin <= alphaReference; break;
+                case 7: anyPass = (alphaMin != alphaReference || alphaMax != alphaReference);
+                        anyFail = (alphaMin <= alphaReference && alphaReference <= alphaMax); break;
+                default: anyPass = false; anyFail = true; break;
                 }
                 emitPass1 = (alphaComparison != 0) && anyPass;
                 emitPass2 = (alphaComparison != 1) && anyFail &&
@@ -926,39 +938,41 @@ private:
                 if (blendKeepsDstRgb) rgb = false;
                 if (!rgb && !alpha && !depth) return;
                 const bool passUsesBlend = effectiveAbe && rgb;
-                const bool passReadsDst = passUsesBlend || hasDate;
+                uint8_t hwBlendMode = 0u;
+                if (passUsesBlend && !hasDate && !state.pabe && (state.colclamp & 1u) != 0u) {
+                    const unsigned sel = unsigned(context.alpha & 255u);
+                    const unsigned fix = unsigned((context.alpha >> 32) & 255u);
+                    if ((sel == 0x44u && alphaMax <= 128) || (sel == 0x64u && fix <= 128u)) {
+                        hwBlendMode = 1u;
+                    } else if ((sel == 0x48u && alphaMax <= 128) || (sel == 0x68u && fix <= 128u)) {
+                        hwBlendMode = 2u;
+                    }
+                }
+                const bool passReadsDst = (passUsesBlend && hwBlendMode == 0u) || hasDate;
                 const uint32_t packedBlend =
                     (passUsesBlend ? 1u : 0u) | (uint32_t(context.alpha & 255u) << 1) |
                     (uint32_t((context.alpha >> 32) & 255u) << 9) |
-                    (uint32_t(state.colclamp & 1u) << 17) | ((state.pabe ? 1u : 0u) << 18);
+                    (uint32_t(state.colclamp & 1u) << 17) | ((state.pabe ? 1u : 0u) << 18) |
+                    ((hwBlendMode != 0u ? 1u : 0u) << 19);
                 const uint32_t packedAlphaTest =
                     (uint32_t(alphaComparison) & 15u) | ((uint32_t(alphaReference) & 255u) << 4) |
                     ((failedAlpha ? 1u : 0u) << 12) | (uint32_t(destinationAlpha + 1) << 13);
 
-                const uint32_t primIndex = static_cast<uint32_t>(primDataScratch.size() / 36);
-                const std::array<uint32_t, 36> record{
-                    // Slot 0: pos0.xy, pos1.xy
-                    f2u(positions[0].x), f2u(positions[0].y), f2u(positions[1].x), f2u(positions[1].y),
-                    // Slot 1: pos2.xy, depth0, depth1
-                    f2u(positions[2].x), f2u(positions[2].y), f2u(depths[0]), f2u(depths[1]),
-                    // Slot 2: depth2, coord0.xyz
-                    f2u(depths[2]), f2u(coordinates[0].x), f2u(coordinates[0].y), f2u(coordinates[0].z),
-                    // Slot 3: coord1.xyz, coord2.x
-                    f2u(coordinates[1].x), f2u(coordinates[1].y), f2u(coordinates[1].z), f2u(coordinates[2].x),
-                    // Slot 4: coord2.yz, spare, spare
-                    f2u(coordinates[2].y), f2u(coordinates[2].z), 0u, 0u,
-                    // Slot 5: packedColors[0..2], packedFogFactors
-                    packedColors[0], packedColors[1], packedColors[2], packedFogFactors,
-                    // Slot 6: state0 (fogColor, modes, blend, alphaTest)
-                    packedFogColor, packedModes, packedBlend, packedAlphaTest,
-                    // Slot 7: state1 (wrapU, wrapV, colorSrc, spare)
-                    packedWrapU, packedWrapV, packedColorSrc, 0u,
-                    // Slot 8: GL pixel scissor / quad bounds (px0, py0, px1, py1)
-                    f2u(px0), f2u(py0), f2u(px1), f2u(py1),
-                };
-                primDataScratch.insert(primDataScratch.end(), record.begin(), record.end());
+                const std::size_t oldSize = primDataScratch.size();
+                const uint32_t primIndex = static_cast<uint32_t>(oldSize / 36);
+                primDataScratch.resize(oldSize + 36);
+                uint32_t* dst = primDataScratch.data() + oldSize;
+                dst[0] = f2u(positions[0].x); dst[1] = f2u(positions[0].y); dst[2] = f2u(positions[1].x); dst[3] = f2u(positions[1].y);
+                dst[4] = f2u(positions[2].x); dst[5] = f2u(positions[2].y); dst[6] = f2u(depths[0]); dst[7] = f2u(depths[1]);
+                dst[8] = f2u(depths[2]); dst[9] = f2u(coordinates[0].x); dst[10] = f2u(coordinates[0].y); dst[11] = f2u(coordinates[0].z);
+                dst[12] = f2u(coordinates[1].x); dst[13] = f2u(coordinates[1].y); dst[14] = f2u(coordinates[1].z); dst[15] = f2u(coordinates[2].x);
+                dst[16] = f2u(coordinates[2].y); dst[17] = f2u(coordinates[2].z); dst[18] = 0u; dst[19] = 0u;
+                dst[20] = packedColors[0]; dst[21] = packedColors[1]; dst[22] = packedColors[2]; dst[23] = packedFogFactors;
+                dst[24] = packedFogColor; dst[25] = packedModes; dst[26] = packedBlend; dst[27] = packedAlphaTest;
+                dst[28] = packedWrapU; dst[29] = packedWrapV; dst[30] = packedColorSrc; dst[31] = 0u;
+                dst[32] = f2u(px0); dst[33] = f2u(py0); dst[34] = f2u(px1); dst[35] = f2u(py1);
                 batchCmdScratch.push_back(BatchCommand{
-                    primIndex, drawIdx, depthFunc, rgb, alpha, depth,
+                    primIndex, drawIdx, depthFunc, rgb, alpha, depth, hwBlendMode,
                     state.prim.tme ? draw.texture.id : 0u,
                     draw.colorSource.id,
                     passReadsDst,
@@ -995,12 +1009,13 @@ private:
 
         GLenum curDepthFunc = 0;
         bool curRgb = true, curAlpha = true, curDepth = true;
+        uint8_t curHwBlend = 0u;
         bool maskInitialized = false;
         GLuint curTex0 = 0, curTex1 = 0, curTex2 = 0;
         bool targetColorDirty = true; // ClearBackground / seed / resumed surface preceded this pass.
         uint32_t singleDirtyDraw = std::numeric_limits<uint32_t>::max();
 
-        const auto applyState = [&](GLenum depthFunc, bool rgb, bool alpha, bool depth,
+        const auto applyState = [&](GLenum depthFunc, bool rgb, bool alpha, bool depth, uint8_t hwBlend,
                                     GLuint tex0, GLuint tex1, GLuint tex2) {
             if (depthFunc != curDepthFunc) {
                 glDepthFunc(depthFunc);
@@ -1014,6 +1029,22 @@ private:
             if (!maskInitialized || depth != curDepth) {
                 glDepthMask(depth);
                 curDepth = depth;
+            }
+            if (!maskInitialized || hwBlend != curHwBlend) {
+                if (hwBlend == 0u) {
+                    glDisable(GL_BLEND);
+                } else {
+                    if (curHwBlend == 0u || !maskInitialized) {
+                        glEnable(GL_BLEND);
+                        glBlendEquation(GL_FUNC_ADD);
+                    }
+                    if (hwBlend == 1u) {
+                        glBlendFuncSeparate(GL_SRC1_ALPHA, GL_ONE_MINUS_SRC1_ALPHA, GL_ONE, GL_ZERO);
+                    } else {
+                        glBlendFuncSeparate(GL_SRC1_ALPHA, GL_ONE, GL_ONE, GL_ZERO);
+                    }
+                }
+                curHwBlend = hwBlend;
             }
             maskInitialized = true;
             if (tex0 && tex0 != curTex0) {
@@ -1060,7 +1091,7 @@ private:
             if (!readsDst) {
                 while (end < cmdCount) {
                     const auto& next = batchCmdScratch[end];
-                    if (next.readsDst || next.depthFunc != first.depthFunc ||
+                    if (next.readsDst || next.hwBlendMode != first.hwBlendMode || next.depthFunc != first.depthFunc ||
                         next.rgbMask != first.rgbMask || next.alphaMask != first.alphaMask ||
                         next.depthMask != first.depthMask) break;
                     if (next.texId && tex0 && next.texId != tex0) break;
@@ -1144,7 +1175,7 @@ private:
                 }
             }
 
-            applyState(first.depthFunc, first.rgbMask, first.alphaMask, first.depthMask, tex0, tex1, tex2);
+            applyState(first.depthFunc, first.rgbMask, first.alphaMask, first.depthMask, first.hwBlendMode, tex0, tex1, tex2);
             glDrawArrays(GL_TRIANGLES, static_cast<GLint>(first.primIndex * 6),
                          static_cast<GLsizei>((end - i) * 6));
             if (first.rgbMask || first.alphaMask) {
@@ -1159,6 +1190,10 @@ private:
             i = end;
         }
 
+        if (curHwBlend != 0u) {
+            glDisable(GL_BLEND);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        }
         glActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_BUFFER, 0);
         glActiveTexture(GL_TEXTURE2);
@@ -1249,7 +1284,8 @@ flat in uvec4 vState0;
 flat in uvec4 vState1;
 flat in vec4 vScissorGl;
 
-out vec4 finalColor;
+layout(location = 0, index = 0) out vec4 finalColor;
+layout(location = 0, index = 1) out vec4 blendFactor;
 uniform vec3 outputGrid; // Attachment height and host samples per GS pixel in X and Y.
 uniform sampler2D gsTexture;
 uniform sampler2D gsDestination;
@@ -1436,8 +1472,9 @@ void main() {
 
     uint bl = vState0.z;
     bool abe = (bl & 1u) != 0u;
+    bool hwBlend = (bl & (1u << 19)) != 0u;
     bool pabe = (bl & (1u << 18)) != 0u;
-    bool blend = abe && (!pabe || (rgba.a & 128) != 0);
+    bool blend = abe && !hwBlend && (!pabe || (rgba.a & 128) != 0);
     ivec4 dst;
     if (blend || destAlpha >= 0)
         dst = ivec4(round(texelFetch(gsDestination, ivec2(gl_FragCoord.xy), 0) * 255.0));
@@ -1455,6 +1492,13 @@ void main() {
         rgba.rgb = colclamp ? clamp(result, 0, 255) : result & 255;
     }
     finalColor = vec4(rgba) / 255.0;
+    if (hwBlend) {
+        int factor = int((bl >> 5) & 3u);
+        int c = factor == 0 ? rgba.a : int((bl >> 9) & 255u);
+        blendFactor = vec4(0.0, 0.0, 0.0, float(c) / 128.0);
+    } else {
+        blendFactor = vec4(1.0);
+    }
 }
 )GLSL";
 

@@ -234,6 +234,10 @@ drakengard_replace_pinned(runtime_presentation_metric
     "yield EE idle VBlank spin-wait to scheduler")
 include("${CMAKE_CURRENT_LIST_DIR}/gs_cpu_fifo.cmake")
 drakengard_fifo_runtime(runtime_presentation_metric)
+drakengard_replace_pinned(runtime_presentation_metric
+    "        h.next = (h.next + 1u) % static_cast<uint32_t>(h.pcs.size());"
+    "        static_assert((std::tuple_size_v<decltype(h.pcs)> & (std::tuple_size_v<decltype(h.pcs)> - 1u)) == 0u);\n        h.next = (h.next + 1u) & static_cast<uint32_t>(h.pcs.size() - 1u);"
+    "bitmask dispatch history index")
 file(CONFIGURE OUTPUT "${runtime_file}"
     CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"gs_live_presenter.h\"\n#include \"capture/gs_frame_replay_export.h\"\n#include <exception>\n#include \"game_thread_guard.h\"\n#include \"kernel_functions.h\"\n#include \"firmware_functions.h\"\n#include \"strict_device_error.h\"\n#include \"sif_diagnostic.h\"\n#include \"sif_transport.h\"\n#include \"ee_dispatch_lookup.h\"\n#include \"ee_transfer_diagnostic.h\"\n#include \"ee_idle_vblank.h\"\n${runtime_presentation_metric}" @ONLY)
 set_source_files_properties("${runtime_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES

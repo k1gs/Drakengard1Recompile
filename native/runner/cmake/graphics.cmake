@@ -700,7 +700,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/gs_p8_sprite.cmake")
 drakengard_prepare_p8_sprites(graphics_clut_measured)
 drakengard_fifo_backend(graphics_clut_measured)
 drakengard_replace_pinned(graphics_clut_measured
-    [=[    if (CanQueueCpuCommand() && m_drawFifo.submit(this,ExecuteCpuCommand,batch)) return;]=]
+    [=[    if (CanQueueCpuCommand() && m_drawFifo.submitBatch(this,ExecuteCpuCommand,batch)) return;]=]
     [=[    if (CanQueueCpuCommand()) {
         thread_local bool hooksInstalled = false;
         if (!hooksInstalled) {
@@ -714,7 +714,7 @@ drakengard_replace_pinned(graphics_clut_measured
                 }, std::memory_order_release);
             }
         }
-        if (m_drawFifo.submit(this,ExecuteCpuCommand,batch)) return;
+        if (m_drawFifo.submitBatch(this,ExecuteCpuCommand,batch)) return;
     }]=]
     "batch the snapshot cache lock")
 drakengard_replace_pinned(graphics_clut_measured
@@ -905,16 +905,28 @@ foreach(vertex_register IN ITEMS XYZF2 XYZ2)
 endforeach()
 drakengard_replace_pinned(frontend_source
     "        recordGifTagDebugEventUnlocked(sizeBytes, nloop, flg, nreg);"
-    "        recordGifTagDebugEventUnlocked(sizeBytes, nloop, flg, nreg);\n        drakengard::observeGsGifTag(offset-16u,tagLo,tagHi);"
+    "        if (!m_debugHistoryPaused) recordGifTagDebugEventUnlocked(sizeBytes, nloop, flg, nreg);\n        if (drakengard::gsMetricEnvPath) drakengard::observeGsGifTag(offset-16u,tagLo,tagHi);"
     "active GIF tag sample")
 drakengard_replace_pinned(frontend_source
     "                    writeRegisterPacked(regs[r], lo, hi);"
-    "                    drakengard::gsCurrentGifDataOffset=offset-16u;\n                    writeRegisterPacked(regs[r], lo, hi);"
+    "                    if (drakengard::gsMetricEnvPath) drakengard::gsCurrentGifDataOffset=offset-16u;\n                    writeRegisterPacked(regs[r], lo, hi);"
     "packed GIF data offset")
 drakengard_replace_pinned(frontend_source
     "                    writeRegisterUnlocked(regs[r], loadLE64(data + offset));"
-    "                    drakengard::gsCurrentGifDataOffset=offset;\n                    writeRegisterUnlocked(regs[r], loadLE64(data + offset));"
+    "                    if (drakengard::gsMetricEnvPath) drakengard::gsCurrentGifDataOffset=offset;\n                    writeRegisterUnlocked(regs[r], loadLE64(data + offset));"
     "register GIF data offset")
+drakengard_replace_pinned(frontend_source
+    "        GSPrimitiveBatch batch = buildDrawBatch(needed);\n        updatePreferredDisplaySourceForDraw(batch);\n        m_backend->Submit(batch);"
+    "        GSPrimitiveBatch batch = buildDrawBatch(needed);\n        m_backend->Submit(batch);"
+    "skip unused preferred display source tracking on vertexKick")
+drakengard_replace_pinned(frontend_source
+    "        recordDrawDebugEventUnlocked(needed);"
+    "        if (!m_debugHistoryPaused) recordDrawDebugEventUnlocked(needed);"
+    "inline debug history pause check on vertexKick")
+drakengard_replace_pinned(frontend_source
+    "GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const\n{\n    GSPrimitiveBatch batch{};"
+    "GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const\n{\n    GSPrimitiveBatch batch;"
+    "avoid redundant zero-fill of GSPrimitiveBatch before full initialization")
 set(frontend_file "${CMAKE_BINARY_DIR}/private_sampled_GsFrontend.cpp")
 foreach(gs_fence IN ITEMS Finish Signal Label)
     string(TOUPPER "${gs_fence}" gs_fence_name)

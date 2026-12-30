@@ -126,11 +126,14 @@ inline unsigned gsMetricStartDelay() {
     }();
     return seconds;
 }
+inline const char* const gsMetricEnvPath = []() -> const char* {
+    const char* p = std::getenv("DRAKENGARD_GS_METRICS_OUTPUT");
+    return (p && *p) ? p : nullptr;
+}();
 inline const char* gsMetricPath() {
-    static const char* path = std::getenv("DRAKENGARD_GS_METRICS_OUTPUT");
-    if (!path || !*path) return nullptr;
+    if (!gsMetricEnvPath) return nullptr;
     static const GsMetricGate gate(GsMetricClock::now(), gsMetricStartDelay());
-    return gate.active(GsMetricClock::now()) ? path : nullptr;
+    return gate.active(GsMetricClock::now()) ? gsMetricEnvPath : nullptr;
 }
 inline void consumeEeGifProbeIfMatching();
 inline void observeGsRawVertex(uint64_t encoding, uint64_t lo, uint64_t hi) {

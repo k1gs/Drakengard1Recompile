@@ -76,7 +76,7 @@ void GSCpuBackend::ExecuteCpuCommand(void* ptr,const drakengard::GsFifoCommand& 
 }
 void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
-    if (CanQueueCpuCommand() && m_drawFifo.submit(this,ExecuteCpuCommand,batch)) return;
+    if (CanQueueCpuCommand() && m_drawFifo.submitBatch(this,ExecuteCpuCommand,batch)) return;
     DrainCpuCommands();
     SubmitImmediate(batch,true);
 }
