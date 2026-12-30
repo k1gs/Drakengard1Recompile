@@ -1061,6 +1061,110 @@ drakengard_replace_pinned(frontend_source
                     }
                 }
             }
+            else if (nreg == 2u && nloop >= 2u && !drakengard::gsMetricEnvPath && m_debugHistoryPaused &&
+                regs[0] == 0x01u && (regs[1] == 0x04u || regs[1] == 0x05u) &&
+                (m_prim.type == GS_PRIM_TRISTRIP || m_prim.type == GS_PRIM_TRIANGLE || m_prim.type == GS_PRIM_TRIFAN) &&
+                static_cast<uint64_t>(offset) + static_cast<uint64_t>(nloop) * 32ull <= sizeBytes)
+            {
+                const bool hasFog = (regs[1] == 0x04u);
+                const bool ownsPic = drakengard::ownsGamePicture(this);
+                auto* cpuBackend = dynamic_cast<GSCpuBackend*>(m_backend.get());
+                GSPrimitiveBatch batch;
+                batch.vertexCount = 3u;
+                batch.state.context = m_ctx[m_prim.ctxt ? 1 : 0];
+                batch.state.prim = m_prim;
+                batch.state.texa = m_texa;
+                batch.state.texclut = m_texclut;
+                batch.state.pabe = m_pabe;
+                batch.state.scanmsk = m_scanmsk;
+                batch.state.dimx = m_dimx;
+                batch.state.dthe = m_dthe;
+                batch.state.colclamp = m_colclamp;
+                batch.state.fogR = m_fogR;
+                batch.state.fogG = m_fogG;
+                batch.state.fogB = m_fogB;
+                batch.state.textureWidth = static_cast<uint16_t>(1u << std::min<uint32_t>(batch.state.context.tex0.tw, 10u));
+                batch.state.textureHeight = static_cast<uint16_t>(1u << std::min<uint32_t>(batch.state.context.tex0.th, 10u));
+                const uint64_t tex1 = batch.state.context.tex1;
+                const uint8_t mmag = static_cast<uint8_t>((tex1 >> 5u) & 0x1u);
+                const uint8_t mmin = static_cast<uint8_t>((tex1 >> 6u) & 0x7u);
+                batch.state.linearFilter = mmag != 0u || mmin == 1u || (mmin & 0x4u) != 0u;
+
+                drakengard::GsCpuDrawFifo::PacketScope pktScope(
+                    (cpuBackend && cpuBackend->CanQueueCpuCommand()) ? &cpuBackend->m_drawFifo : nullptr,
+                    cpuBackend);
+                const uint8_t* ptr = data + offset;
+                offset += nloop * 32u;
+                for (uint32_t loop = 0u; loop < nloop; ++loop, ptr += 32u)
+                {
+                    const uint64_t rgbaLo = loadLE64(ptr + 0u);
+                    const uint64_t rgbaHi = loadLE64(ptr + 8u);
+                    const uint8_t rCol = static_cast<uint8_t>(rgbaLo & 0xFFu);
+                    const uint8_t gCol = static_cast<uint8_t>((rgbaLo >> 32u) & 0xFFu);
+                    const uint8_t bCol = static_cast<uint8_t>(rgbaHi & 0xFFu);
+                    const uint8_t aCol = static_cast<uint8_t>((rgbaHi >> 32u) & 0xFFu);
+
+                    const uint64_t xyzLo = loadLE64(ptr + 16u);
+                    const uint64_t xyzHi = loadLE64(ptr + 24u);
+                    const uint16_t vx = static_cast<uint16_t>(xyzLo & 0xFFFFu);
+                    const uint16_t vy = static_cast<uint16_t>((xyzLo >> 32u) & 0xFFFFu);
+                    const uint32_t vz = hasFog ? static_cast<uint32_t>((xyzHi >> 4u) & 0xFFFFFFu)
+                                               : static_cast<uint32_t>(xyzHi & 0xFFFFFFFFu);
+                    const uint8_t vfog = hasFog ? static_cast<uint8_t>((xyzHi >> 36u) & 0xFFu) : m_curFog;
+                    const bool drawing = ((xyzHi >> 47u) & 1u) == 0u;
+
+                    m_curR = rCol; m_curG = gCol; m_curB = bCol; m_curA = aCol;
+
+                    GSVertex& vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
+                    vtx.x = static_cast<float>(vx) * (1.0f / 16.0f);
+                    vtx.y = static_cast<float>(vy) * (1.0f / 16.0f);
+                    vtx.z = static_cast<float>(vz);
+                    vtx.r = rCol; vtx.g = gCol; vtx.b = bCol; vtx.a = aCol;
+                    vtx.q = m_curQ; vtx.s = m_curS; vtx.t = m_curT;
+                    vtx.u = m_curU; vtx.v = m_curV;
+                    vtx.fog = vfog;
+
+                    ++m_vtxCount;
+                    ++m_vtxIndex;
+                    if (m_vtxCount < 3) continue;
+
+                    if (drawing && m_backend)
+                    {
+                        batch.vertices[0] = m_vtxQueue[0];
+                        batch.vertices[1] = m_vtxQueue[1];
+                        batch.vertices[2] = m_vtxQueue[2];
+                        if (pktScope.isActive())
+                        {
+                            if (!cpuBackend->SubmitInPacket(batch))
+                            {
+                                pktScope.releaseEarly();
+                                m_backend->Submit(batch);
+                            }
+                        }
+                        else
+                        {
+                            m_backend->Submit(batch);
+                        }
+                        if (ownsPic) drakengard::observeGsFieldDraw(batch);
+                    }
+
+                    if (m_prim.type == GS_PRIM_TRISTRIP)
+                    {
+                        m_vtxQueue[0] = m_vtxQueue[1];
+                        m_vtxQueue[1] = m_vtxQueue[2];
+                        m_vtxCount = 2;
+                    }
+                    else if (m_prim.type == GS_PRIM_TRIANGLE)
+                    {
+                        m_vtxCount = 0;
+                    }
+                    else
+                    {
+                        m_vtxQueue[1] = m_vtxQueue[2];
+                        m_vtxCount = 2;
+                    }
+                }
+            }
             else
             {
                 for (uint32_t loop = 0; loop < nloop; ++loop)
@@ -1256,9 +1360,90 @@ drakengard_replace_pinned(vif_source
                         fastUnpacked = true;
                     }
                 }
+                else if (maskEnable && (vif1_regs.mode & 3u) == 0u && cl >= wl && wl == 1u &&
+                         (vif1_regs.mask & 0x3Fu) == 0u && ((vif1_regs.mask >> 6u) & 3u) != 0u)
+                {
+                    const uint32_t m3 = (vif1_regs.mask >> 6u) & 3u;
+                    const uint32_t wFill = (m3 == 1u) ? vif1_regs.row[3] : vif1_regs.col[0];
+                    const bool writeW = (m3 == 1u || m3 == 2u);
+                    if (vl == 0u && vn == 2u)
+                    {
+                        uint32_t destVec = vuAddr;
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                        {
+                            uint8_t* dst = m_vu1Data + destVec * 16u;
+                            std::memcpy(dst, srcBase + i * 12u, 12u);
+                            if (writeW) std::memcpy(dst + 12u, &wFill, 4u);
+                            destVec = (destVec + cl) & 0x3FFu;
+                        }
+                        fastUnpacked = true;
+                    }
+                    else if (vl == 1u && vn == 2u)
+                    {
+                        uint32_t destVec = vuAddr;
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                        {
+                            const uint8_t* sv = srcBase + i * 6u;
+                            uint16_t raw[3];
+                            std::memcpy(raw, sv, 6u);
+                            uint32_t out[4];
+                            out[0] = zeroExtend ? uint32_t(raw[0]) : uint32_t(int32_t(int16_t(raw[0])));
+                            out[1] = zeroExtend ? uint32_t(raw[1]) : uint32_t(int32_t(int16_t(raw[1])));
+                            out[2] = zeroExtend ? uint32_t(raw[2]) : uint32_t(int32_t(int16_t(raw[2])));
+                            uint8_t* dst = m_vu1Data + destVec * 16u;
+                            if (writeW) { out[3] = wFill; std::memcpy(dst, out, 16u); }
+                            else { std::memcpy(dst, out, 12u); }
+                            destVec = (destVec + cl) & 0x3FFu;
+                        }
+                        fastUnpacked = true;
+                    }
+                    else if (vl == 2u && vn == 2u)
+                    {
+                        uint32_t destVec = vuAddr;
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                        {
+                            const uint8_t* sv = srcBase + i * 3u;
+                            uint32_t out[4];
+                            out[0] = zeroExtend ? uint32_t(sv[0]) : uint32_t(int32_t(int8_t(sv[0])));
+                            out[1] = zeroExtend ? uint32_t(sv[1]) : uint32_t(int32_t(int8_t(sv[1])));
+                            out[2] = zeroExtend ? uint32_t(sv[2]) : uint32_t(int32_t(int8_t(sv[2])));
+                            uint8_t* dst = m_vu1Data + destVec * 16u;
+                            if (writeW) { out[3] = wFill; std::memcpy(dst, out, 16u); }
+                            else { std::memcpy(dst, out, 12u); }
+                            destVec = (destVec + cl) & 0x3FFu;
+                        }
+                        fastUnpacked = true;
+                    }
+                }
                 uint32_t srcIndex = 0u;
+                uint32_t slowCyclePos = 0u;
+                uint32_t slowDestVec = vuAddr & 0x3FFu;
+                const uint32_t slowSkipStep = (cl >= wl) ? (cl - wl) : 0u;
                 for (uint32_t writeIndex = 0; !fastUnpacked && writeIndex < writeVectorCount; ++writeIndex)]=]
     "VIF1 UNPACK fast paths for V4/V3/V2-32, V4/V2-16, V4-8")
+drakengard_replace_pinned(vif_source
+    [=[                    const uint32_t cyclePos = writeIndex % wl;
+                    const bool sourceAvailable = (cl >= wl) || (cyclePos < cl);
+
+                    uint32_t destVec = 0;
+                    if (cl >= wl)
+                    {
+                        destVec = (vuAddr + (writeIndex / wl) * cl + cyclePos) & 0x3FFu;
+                    }
+                    else
+                    {
+                        destVec = (vuAddr + writeIndex) & 0x3FFu;
+                    }]=]
+    [=[                    const uint32_t cyclePos = slowCyclePos;
+                    const uint32_t destVec = slowDestVec;
+                    if (++slowCyclePos == wl) {
+                        slowCyclePos = 0u;
+                        slowDestVec = (slowDestVec + 1u + slowSkipStep) & 0x3FFu;
+                    } else {
+                        slowDestVec = (slowDestVec + 1u) & 0x3FFu;
+                    }
+                    const bool sourceAvailable = (cl >= wl) || (cyclePos < cl);]=]
+    "eliminate per-vector division in VIF1 UNPACK slow loop")
 set(vif_file "${CMAKE_BINARY_DIR}/private_observed_Vif1.cpp")
 file(CONFIGURE OUTPUT "${vif_file}" CONTENT "#include \"vif0_unpack.h\"\n#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n#include \"native_phase_time.h\"\n${vif_source}" @ONLY)
 set_source_files_properties("${vif_file}" TARGET_DIRECTORY ps2_runtime PROPERTIES
