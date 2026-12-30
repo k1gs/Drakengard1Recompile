@@ -1252,25 +1252,38 @@ public:
                 if (cachedPageBase != static_cast<uint32_t>(firstPage * GSMem::GS_PAGE_SIZE))
                     firstPageDefinitelyClean = true;
             }
-            // O(1) 32-slot direct-mapped MRU hit with per-page epoch validation
-            // (survives unrelated page uploads, TEXFLUSH, and non-indexed CLUT loads).
-            const uint32_t mruIdx = (key.tbp0 ^ (key.tbp0 >> 5u) ^ (uint32_t(key.csa) << 2u) ^ key.psm) & (BackendState::kMruSlots - 1u);
+            // O(1) 256-slot direct-mapped MRU hit with per-page epoch and per-CLUT epoch validation
+            // (survives unrelated page uploads, TEXFLUSH, and unrelated CLUT loads).
+            const uint32_t mruIdx = mruSlotIndex(key);
             auto& mru = bState.mruSlots[mruIdx];
             if (mru.rgba && mru.pageCount > 0u &&
                 mru.useContent == useContent && firstPageDefinitelyClean &&
-                (!indexed || mru.rawClutGen == bState.rawClutGeneration) &&
                 mru.baseKey == key) {
-                bool pagesClean = true;
-                for (uint8_t pi = 0u; pi < mru.pageCount; ++pi) {
-                    if (bState.pageEpoch[mru.pages[pi]] > mru.snapshotEpoch) {
-                        pagesClean = false;
-                        break;
+                bool clutOk = !indexed;
+                if (indexed) {
+                    if (mru.rawClutGen == bState.rawClutGeneration) {
+                        clutOk = true;
+                    } else if (bState.clutKnown) {
+                        const uint64_t resolvedClut = resolveClutEpoch(bState, tex);
+                        if (resolvedClut == mru.clutEpoch) {
+                            mru.rawClutGen = bState.rawClutGeneration;
+                            clutOk = true;
+                        }
                     }
                 }
-                if (pagesClean) {
-                    ++statHits;
-                    ++statMruHits;
-                    return {Status::Decoded, mru.rgba, mru.matchesVram, encoding};
+                if (clutOk) {
+                    bool pagesClean = true;
+                    for (uint8_t pi = 0u; pi < mru.pageCount; ++pi) {
+                        if (bState.pageEpoch[mru.pages[pi]] > mru.snapshotEpoch) {
+                            pagesClean = false;
+                            break;
+                        }
+                    }
+                    if (pagesClean) {
+                        ++statHits;
+                        ++statMruHits;
+                        return {Status::Decoded, mru.rgba, mru.matchesVram, encoding};
+                    }
                 }
             }
             const auto updateMru = [&](const Entry& entry, bool contentMode) {
@@ -1284,6 +1297,7 @@ public:
                     if (fits && count > 0u) {
                         mru.snapshotEpoch = bState.epoch;
                         mru.rawClutGen = bState.rawClutGeneration;
+                        mru.clutEpoch = entry.key.clutEpoch;
                         mru.pageCount = count;
                         mru.useContent = contentMode;
                         mru.baseKey = key;
@@ -1420,7 +1434,7 @@ public:
                     Entry created{key, keyHash, std::move(expectedPageIds), expectedMaxEpoch,
                                   useContent, resolvedFirstPageStale, result.rgba, result.matchesVram, stamp};
                     if (!resolvedFirstPageStale && !bState->unflushedPages.test(firstPage)) {
-                        const uint32_t mruIdx = (key.tbp0 ^ (key.tbp0 >> 5u) ^ (uint32_t(key.csa) << 2u) ^ key.psm) & (BackendState::kMruSlots - 1u);
+                        const uint32_t mruIdx = mruSlotIndex(key);
                         auto& mru = bState->mruSlots[mruIdx];
                         uint8_t count = 0u;
                         bool fits = true;
@@ -1431,6 +1445,7 @@ public:
                         if (fits && count > 0u) {
                             mru.snapshotEpoch = bState->epoch;
                             mru.rawClutGen = bState->rawClutGeneration;
+                            mru.clutEpoch = currentClut;
                             mru.pageCount = count;
                             mru.useContent = useContent;
                             mru.baseKey = key;
@@ -1559,11 +1574,12 @@ private:
         uint64_t paletteTick{0};
         uint64_t entryTick{0};
         uint64_t lastUse{0};
-        static constexpr uint32_t kMruSlots = 64u;
+        static constexpr uint32_t kMruSlots = 256u;
         static constexpr uint8_t kMruMaxPages = 32u;
         struct MruSlot {
             uint64_t snapshotEpoch{0};
             uint64_t rawClutGen{0};
+            uint64_t clutEpoch{0};
             uint16_t pages[kMruMaxPages]{};
             uint8_t pageCount{0};
             bool useContent{false};
@@ -1582,6 +1598,11 @@ private:
             pageBuckets.fill(-1);
         }
     };
+
+    static constexpr uint32_t mruSlotIndex(const SnapshotKey& key) noexcept {
+        return (key.tbp0 ^ (key.tbp0 >> 5u) ^ (uint32_t(key.csa) << 2u) ^
+                key.psm ^ (key.width >> 3u) ^ (key.height >> 1u)) & (BackendState::kMruSlots - 1u);
+    }
 
     static uint64_t hashGsPage8K(const uint8_t* page) noexcept {
         uint64_t h0 = 0x9e3779b97f4a7c15ull;

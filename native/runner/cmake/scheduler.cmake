@@ -14,11 +14,38 @@ replace_scheduler("${scheduler_wait}"
 set(scheduler_run_entry "    m_running.store(true, std::memory_order_release);")
 replace_scheduler("${scheduler_run_entry}" "${scheduler_run_entry}\n    EeDeviceSafePoint devices;")
 replace_scheduler("    constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);"
-    "    constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);\n    thread_local uint64_t g_pendingIopEeCycles = 0u;")
+    "    constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);\n    thread_local uint64_t g_pendingIopEeCycles = 0u;\n    thread_local uint64_t g_pendingEeTimerCycles = 0u;\n    thread_local uint64_t g_checkpointFastUntil = 0u;")
 replace_scheduler("        processPendingEvents();"
-    "        {\n            if (g_pendingIopEeCycles != 0u) {\n                m_runtime.advanceIopEeCycles(g_pendingIopEeCycles);\n                g_pendingIopEeCycles = 0u;\n            }\n            const auto* main = thread(kMainThreadId);\n            devices.advance(*this,m_runtime,m_eeCycle,(m_enabledIntcMask & 1u)!=0,main ? &main->context : nullptr);\n        }\n        processPendingEvents();")
+    "        {\n            g_checkpointFastUntil = 0u;\n            if (g_pendingEeTimerCycles != 0u) {\n                m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(g_pendingEeTimerCycles);\n                g_pendingEeTimerCycles = 0u;\n            }\n            if (g_pendingIopEeCycles != 0u) {\n                m_runtime.advanceIopEeCycles(g_pendingIopEeCycles);\n                g_pendingIopEeCycles = 0u;\n            }\n            const auto* main = thread(kMainThreadId);\n            devices.advance(*this,m_runtime,m_eeCycle,(m_enabledIntcMask & 1u)!=0,main ? &main->context : nullptr);\n        }\n        processPendingEvents();")
+replace_scheduler("bool EeScheduler::checkpointDue(uint32_t cycles) noexcept\n{\n    accountCycles(cycles);"
+    [=[bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+{
+    const uint64_t fastElapsed = cycles ? static_cast<uint64_t>(cycles) : 1ull;
+    if (m_eeCycle + fastElapsed < g_checkpointFastUntil)
+    {
+        m_eeCycle += fastElapsed;
+        g_pendingEeTimerCycles += fastElapsed;
+        g_pendingIopEeCycles += fastElapsed;
+        return false;
+    }
+    accountCycles(cycles);]=])
+replace_scheduler("    if (m_eeCycle < m_sliceEndCycle)\n    {\n        return false;\n    }"
+    [=[    if (m_eeCycle < m_sliceEndCycle)
+    {
+        uint64_t fastLimit = std::min<uint64_t>(m_sliceEndCycle, m_eeCycle + 128u);
+        if (nextEventCycle != 0u && nextEventCycle < fastLimit)
+            fastLimit = nextEventCycle;
+        if (g_pendingEeTimerCycles < 128u)
+            fastLimit = std::min<uint64_t>(fastLimit, m_eeCycle + (128u - g_pendingEeTimerCycles));
+        if (g_pendingIopEeCycles < 8192u)
+            fastLimit = std::min<uint64_t>(fastLimit, m_eeCycle + (8192u - g_pendingIopEeCycles));
+        g_checkpointFastUntil = fastLimit;
+        return false;
+    }]=])
+replace_scheduler("    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);"
+    "    g_pendingEeTimerCycles += elapsed;\n    if (g_pendingEeTimerCycles >= 128u)\n    {\n        m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(g_pendingEeTimerCycles);\n        g_pendingEeTimerCycles = 0u;\n    }")
 replace_scheduler("    m_runtime.advanceIopEeCycles(elapsed);"
-    "    g_pendingIopEeCycles += elapsed;\n    if (g_pendingIopEeCycles >= 4096u)\n    {\n        m_runtime.advanceIopEeCycles(g_pendingIopEeCycles);\n        g_pendingIopEeCycles = 0u;\n    }")
+    "    g_pendingIopEeCycles += elapsed;\n    if (g_pendingIopEeCycles >= 8192u)\n    {\n        m_runtime.advanceIopEeCycles(g_pendingIopEeCycles);\n        g_pendingIopEeCycles = 0u;\n    }")
 replace_scheduler("        if (!m_runtime.hasFunction(context.pc))"
     "        const auto function = drakengard::lookupEeDispatch(context.pc);\n        if (!function)")
 replace_scheduler("        PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);\n" "")
@@ -59,6 +86,11 @@ replace_scheduler("        if (checkpointDue(kGuestDispatchCycles))\n        {\n
             const uint64_t nextEvent = m_nextDeadlineCycle.load(std::memory_order_acquire);
             if (nextEvent > m_eeCycle)
                 step = std::min<uint64_t>(step, nextEvent - m_eeCycle);
+            if (g_pendingEeTimerCycles != 0u)
+            {
+                m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(g_pendingEeTimerCycles);
+                g_pendingEeTimerCycles = 0u;
+            }
             const uint64_t nextTimer = m_runtime.memory().cyclesUntilNextEeTimerInterrupt();
             if (nextTimer > 0u)
                 step = std::min<uint64_t>(step, nextTimer);

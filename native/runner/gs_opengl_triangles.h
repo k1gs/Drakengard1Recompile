@@ -1652,6 +1652,7 @@ void main() {
         uint8_t maxAlpha = 255;
     };
     mutable std::vector<CachedGlTexture> snapshotTextureCache;
+    mutable std::array<uint16_t, 512> snapshotGlHint{};
     mutable std::vector<GsOpenGlTriangle> gpuDrawsScratch;
     mutable std::vector<std::size_t> gpuOffsetsScratch;
     mutable std::vector<Texture2D> seedPool;
@@ -1722,12 +1723,27 @@ void main() {
         if (!state.prim.tme) return {};
 
         const auto* targetPtr = snapshot.rgba.get();
-        for (auto& entry : snapshotTextureCache) {
+        const std::size_t hintSlot = (reinterpret_cast<std::uintptr_t>(targetPtr) >> 5u) & 511u;
+        const uint16_t hint = snapshotGlHint[hintSlot];
+        if (hint != 0u && hint <= snapshotTextureCache.size()) {
+            auto& entry = snapshotTextureCache[hint - 1u];
+            if (entry.rawPtr == targetPtr && entry.encoding == snapshot.encoding &&
+                entry.texture.width == width && entry.texture.height == height) {
+                const auto locked = entry.source.lock();
+                if (locked && locked.get() == targetPtr) {
+                    entry.lastUse = ++glCacheTick;
+                    return {entry.texture, entry.minAlpha, entry.maxAlpha};
+                }
+            }
+        }
+        for (std::size_t idx = 0; idx < snapshotTextureCache.size(); ++idx) {
+            auto& entry = snapshotTextureCache[idx];
             if (entry.rawPtr != targetPtr || entry.encoding != snapshot.encoding ||
                 entry.texture.width != width || entry.texture.height != height) continue;
             const auto locked = entry.source.lock();
             if (locked && locked.get() == targetPtr) {
                 entry.lastUse = ++glCacheTick;
+                snapshotGlHint[hintSlot] = static_cast<uint16_t>(idx + 1u);
                 return {entry.texture, entry.minAlpha, entry.maxAlpha};
             }
         }
@@ -1735,7 +1751,8 @@ void main() {
         std::vector<uint8_t> scratch;
         const auto pixels = snapshot.decodedPixels(scratch);
         const auto [minA, maxA] = computeAlphaRange(pixels);
-        for (auto& entry : snapshotTextureCache) {
+        for (std::size_t idx = 0; idx < snapshotTextureCache.size(); ++idx) {
+            auto& entry = snapshotTextureCache[idx];
             if (entry.lastUse < frameBatchTick && entry.source.expired() &&
                 entry.texture.width == width && entry.texture.height == height) {
                 updateRgbaTexture(entry.texture, pixels.data());
@@ -1745,6 +1762,7 @@ void main() {
                 entry.minAlpha = minA;
                 entry.maxAlpha = maxA;
                 entry.lastUse = ++glCacheTick;
+                snapshotGlHint[hintSlot] = static_cast<uint16_t>(idx + 1u);
                 ++uploadedCount;
                 return {entry.texture, minA, maxA};
             }
@@ -1765,10 +1783,12 @@ void main() {
             if (victim != snapshotTextureCache.end()) {
                 destroyRgbaTexture(victim->texture);
                 *victim = {snapshot.rgba, targetPtr, tex, ++glCacheTick, snapshot.encoding, minA, maxA};
+                snapshotGlHint[hintSlot] = static_cast<uint16_t>((victim - snapshotTextureCache.begin()) + 1u);
                 return {tex, minA, maxA};
             }
         }
         snapshotTextureCache.push_back({snapshot.rgba, targetPtr, tex, ++glCacheTick, snapshot.encoding, minA, maxA});
+        snapshotGlHint[hintSlot] = static_cast<uint16_t>(snapshotTextureCache.size());
         return {tex, minA, maxA};
     }
 
@@ -1780,6 +1800,7 @@ void main() {
                                            });
             destroyRgbaTexture(victim->texture);
             snapshotTextureCache.erase(victim);
+            snapshotGlHint.fill(0u);
         }
     }
 

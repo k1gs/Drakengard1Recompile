@@ -975,6 +975,10 @@ drakengard_replace_pinned(arbiter_source
     "    m_queue.push_back(std::move(pkt));"
     "    if(unsigned(pathId)==3u) drakengard::relayGsDmaSource(data,sizeBytes,pkt.data.data());\n    drakengard::caimVifTrace.relayGif(unsigned(pathId),data,sizeBytes,pkt.data.data());\n    if(unsigned(pathId)==1u) drakengard::relayGsKickOrigin(data,sizeBytes,pkt.data.data());\n    m_queue.push_back(std::move(pkt));"
     "GIF source copied buffer identity")
+drakengard_replace_pinned(arbiter_source
+    "    std::stable_sort(m_queue.begin(), m_queue.end(),"
+    "    if (m_queue.size() > 1u)\n    std::stable_sort(m_queue.begin(), m_queue.end(),"
+    "skip stable_sort on single-packet GIF drain")
 file(CONFIGURE OUTPUT "${arbiter_file}"
     CONTENT "#include \"caim_vif_trace.h\"\n#include \"gs_production_metrics.h\"\n${arbiter_source}" @ONLY)
 get_target_property(runtime_sources ps2_runtime SOURCES)
@@ -1041,9 +1045,9 @@ drakengard_replace_pinned(vif_source
                         }
                         fastUnpacked = true;
                     }
-                    else if (vl == 1u && (vn == 3u || vn == 1u))
+                    else if (vl == 1u && vn >= 1u)
                     {
-                        const uint32_t comps = (vn == 3u) ? 4u : 2u;
+                        const uint32_t comps = static_cast<uint32_t>(vn) + 1u;
                         uint32_t destVec = vuAddr;
                         uint32_t cyc = 0u;
                         const uint32_t skipStep = cl - wl;
@@ -1063,27 +1067,25 @@ drakengard_replace_pinned(vif_source
                         }
                         fastUnpacked = true;
                     }
-                    else if (vl == 2u && vn == 3u)
+                    else if (vl == 2u && vn >= 1u)
                     {
+                        const uint32_t comps = static_cast<uint32_t>(vn) + 1u;
                         uint32_t destVec = vuAddr;
                         uint32_t cyc = 0u;
                         const uint32_t skipStep = cl - wl;
                         for (uint32_t i = 0u; i < writeVectorCount; ++i)
                         {
-                            const uint8_t* sv = srcBase + i * 4u;
+                            const uint8_t* sv = srcBase + i * comps;
                             uint32_t out[4];
                             if (zeroExtend)
                             {
-                                out[0] = sv[0]; out[1] = sv[1]; out[2] = sv[2]; out[3] = sv[3];
+                                for (uint32_t c = 0u; c < comps; ++c) out[c] = sv[c];
                             }
                             else
                             {
-                                out[0] = uint32_t(int32_t(int8_t(sv[0])));
-                                out[1] = uint32_t(int32_t(int8_t(sv[1])));
-                                out[2] = uint32_t(int32_t(int8_t(sv[2])));
-                                out[3] = uint32_t(int32_t(int8_t(sv[3])));
+                                for (uint32_t c = 0u; c < comps; ++c) out[c] = uint32_t(int32_t(int8_t(sv[c])));
                             }
-                            std::memcpy(m_vu1Data + destVec * 16u, out, 16u);
+                            std::memcpy(m_vu1Data + destVec * 16u, out, comps * 4u);
                             destVec = (destVec + 1u) & 0x3FFu;
                             if (++cyc == wl) { cyc = 0u; destVec = (destVec + skipStep) & 0x3FFu; }
                         }

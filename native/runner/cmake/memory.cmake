@@ -181,6 +181,30 @@ drakengard_replace_pinned(memory_real_status
     "        uint32_t &gifStat = m_ioRegisters[kGifStat];\n        gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);"
     "        uint32_t &gifStat = m_ioRegisters[kGifStat];\n        gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);\n        g_gifStatFqcDirty.store(true, std::memory_order_relaxed);"
     "mark GIF_STAT dirty on queue update")
+drakengard_replace_pinned(memory_real_status
+    [=[    if (m_gifArbiter)
+        m_gifArbiter->submit(pathId, data, sizeBytes, path2DirectHl);
+    else if (m_gifPacketCallback)
+        m_gifPacketCallback(data, sizeBytes);
+
+    if (m_gifArbiter && drainImmediately)
+        m_gifArbiter->drain();]=]
+    [=[    if (drainImmediately && (!m_gifArbiter || m_gifArbiter->empty()) && m_gifPacketCallback)
+    {
+        drakengard::GsGifPacketScope packetScope(unsigned(pathId), data, sizeBytes);
+        drakengard::CaimGifConsumerScope caimPacket(data, sizeBytes);
+        m_gifPacketCallback(data, sizeBytes);
+        return;
+    }
+
+    if (m_gifArbiter)
+        m_gifArbiter->submit(pathId, data, sizeBytes, path2DirectHl);
+    else if (m_gifPacketCallback)
+        m_gifPacketCallback(data, sizeBytes);
+
+    if (m_gifArbiter && drainImmediately)
+        m_gifArbiter->drain();]=]
+    "zero-copy direct GIF submit when arbiter queue is empty")
 include("${CMAKE_CURRENT_LIST_DIR}/caim_vif_trace.cmake")
 drakengard_trace_caim_memory(memory_real_status)
 include("${CMAKE_CURRENT_LIST_DIR}/gs_cpu_fifo.cmake")
